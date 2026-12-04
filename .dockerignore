@@ -1,0 +1,13 @@
+.venv/
+.venv.orig/
+**/__pycache__/
+.pytest_cache/
+.ruff_cache/
+.git/
+.claude/
+changes/
+docs/
+infra/
+scripts/
+tests/
+read_s3_parquet.py

@@ -1,0 +1,601 @@
+"""単体テスト: OagLoader（docs/tests/unit/oag-loader.md）。"""
+
+import logging
+from collections.abc import Iterator
+from datetime import date
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import duckdb
+import pytest
+from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
+
+from flight_time_mcp.data.oag import FlightsBuildStats, OagLoader
+from flight_time_mcp.data.oag_schema import EXPECTED_OAG_COLUMN_COUNT, OAG_COLUMNS
+from flight_time_mcp.data.store import DataStore
+from flight_time_mcp.errors import DataLoadError
+from tests.fixtures.make_fixtures import (
+    OAG_BASE,
+    oag_row,
+    write_oag_parquet,
+    write_parquet_columns,
+)
+
+S3_URI = "s3://wikivoyage-bucket/pages/oag-export/data"
+
+
+@pytest.fixture
+def cur() -> Iterator[duckdb.DuckDBPyConnection]:
+    store = DataStore()
+    with store.loading_cursor() as c:
+        yield c
+
+
+@pytest.fixture
+def loader() -> OagLoader:
+    return OagLoader("ap-northeast-1")
+
+
+@pytest.fixture
+def boto_client(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, MagicMock]:
+    """boto3.client のモック。(boto3.client のモック, S3 クライアントのモック) を返す。"""
+    client = MagicMock(name="s3_client")
+    factory = MagicMock(name="boto3.client", return_value=client)
+    monkeypatch.setattr("flight_time_mcp.data.oag.boto3.client", factory)
+    return factory, client
+
+
+def _download_args(client: MagicMock) -> list[str]:
+    client.download_file.assert_called_once()
+    call = client.download_file.call_args
+    values = list(call.args)
+    values += [call.kwargs[k] for k in ("Bucket", "Key", "Filename") if k in call.kwargs]
+    return values
+
+
+def _flights(cur, columns: str = "*", where: str = "", order: str = "") -> list[tuple]:
+    sql = f"SELECT {columns} FROM flights"  # noqa: S608
+    if where:
+        sql += f" WHERE {where}"
+    if order:
+        sql += f" ORDER BY {order}"
+    return cur.execute(sql).fetchall()
+
+
+def _flight_numbers(cur) -> set[str]:
+    return {r[0] for r in _flights(cur, "flight_number")}
+
+
+def _count_flights(cur) -> int:
+    try:
+        return cur.execute("SELECT count(*) FROM flights").fetchone()[0]
+    except duckdb.CatalogException:
+        return 0
+
+
+def _load(loader, cur, tmp_path: Path, rows) -> FlightsBuildStats:
+    path = write_oag_parquet(tmp_path / "oag.parquet", rows)
+    return loader.load_flights(cur, path)
+
+
+def _rows_dropped_records(caplog) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if getattr(r, "event", None) == "rows_dropped"]
+
+
+# --------------------------------------------------------------------------
+# 3-1. fetch
+# --------------------------------------------------------------------------
+
+
+def test_ut_oag_001_ローカルパスはそのまま返す(loader, tmp_path, boto_client):
+    factory, _ = boto_client
+    factory.side_effect = AssertionError("boto3.client must not be called")
+    path = write_oag_parquet(tmp_path / "a.parquet", [])
+    workdir = tmp_path / "work"
+    result = loader.fetch(str(path), workdir)
+    assert result == Path(str(path))
+    factory.assert_not_called()
+    assert not workdir.exists() or not any(workdir.iterdir())
+
+
+@pytest.mark.parametrize("case", ["a", "b", "c", "d"])
+def test_ut_oag_002_ローカルパスが存在しない(loader, tmp_path, boto_client, case):
+    factory, _ = boto_client
+    uri = {
+        "a": str(tmp_path / "none.parquet"),
+        "b": str(tmp_path),
+        "c": "",
+        "d": "http://example.com/a.parquet",
+    }[case]
+    with pytest.raises(DataLoadError) as exc_info:
+        loader.fetch(uri, tmp_path / "work")
+    message = str(exc_info.value)
+    assert "OAG file not found" in message
+    assert uri in message
+    factory.assert_not_called()
+
+
+def test_ut_oag_003_s3_からのダウンロード成功(loader, tmp_path, boto_client):
+    factory, client = boto_client
+    workdir = tmp_path / "work"
+    result = loader.fetch(S3_URI, workdir)
+    factory.assert_called_once()
+    assert factory.call_args.args[0] == "s3"
+    assert factory.call_args.kwargs["region_name"] == "ap-northeast-1"
+    expected_args = ["wikivoyage-bucket", "pages/oag-export/data", str(workdir / "oag.parquet")]
+    assert _download_args(client) == expected_args
+    assert result == workdir / "oag.parquet"
+
+
+def test_ut_oag_004_s3_クライアントのタイムアウトとリトライの設定(loader, tmp_path, boto_client):
+    factory, _ = boto_client
+    loader.fetch(S3_URI, tmp_path / "work")
+    config = factory.call_args.kwargs["config"]
+    assert config.connect_timeout == 5
+    assert config.read_timeout == 20
+    assert config.retries == {"mode": "standard", "max_attempts": 3}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ClientError({"Error": {"Code": "403", "Message": "Forbidden"}}, "download_file"),
+        ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "download_file"),
+        EndpointConnectionError(endpoint_url="https://s3.example.invalid"),
+        ReadTimeoutError(endpoint_url="https://s3.example.invalid"),
+    ],
+    ids=["a-403", "b-404", "c-endpoint", "d-timeout"],
+)
+def test_ut_oag_005_s3_のダウンロード失敗(loader, tmp_path, boto_client, error):
+    _, client = boto_client
+    client.download_file.side_effect = error
+    with pytest.raises(DataLoadError) as exc_info:
+        loader.fetch(S3_URI, tmp_path / "work")
+    assert "failed to download OAG data" in str(exc_info.value)
+    assert S3_URI in str(exc_info.value)
+    assert exc_info.value.__cause__ is error
+
+
+@pytest.mark.parametrize("uri", ["s3://", "s3://bucket", "s3://bucket/", "s3:///key"])
+def test_ut_oag_006_s3_の_uri_が不正(loader, tmp_path, boto_client, uri):
+    _, client = boto_client
+    with pytest.raises(DataLoadError) as exc_info:
+        loader.fetch(uri, tmp_path / "work")
+    assert "invalid S3 URI" in str(exc_info.value)
+    assert uri in str(exc_info.value)
+    client.download_file.assert_not_called()
+
+
+# --------------------------------------------------------------------------
+# 3-2. 読み込み（列の割り当てと列数チェック）
+# --------------------------------------------------------------------------
+
+
+def test_ut_oag_010_53列のparquetを読み込む(loader, cur, tmp_path):
+    loader.load_flights(
+        cur,
+        write_oag_parquet(
+            tmp_path / "a.parquet",
+            [{"CARRIER": "JL", "FLTNO": "0001", "DEPAPT": "HND", "ARRAPT": "LHR"}],
+        ),
+    )
+    assert _flights(cur, "carrier, origin_airport, destination_airport") == [("JL", "HND", "LHR")]
+    assert len(OAG_COLUMNS) == 53
+    assert EXPECTED_OAG_COLUMN_COUNT == 53
+
+
+def _base_values() -> list[str | None]:
+    return [oag_row()[c] for c in OAG_COLUMNS]
+
+
+@pytest.mark.parametrize(
+    ("case", "count"),
+    [("a", 52), ("b", 54), ("c", 1), ("d", 0)],
+)
+def test_ut_oag_011_列数が53でない(loader, cur, tmp_path, case, count):
+    values = _base_values()
+    if case == "a":
+        names, row = [f"_COL_{i}" for i in range(52)], values[:52]
+    elif case == "b":
+        names, row = [f"_COL_{i}" for i in range(54)], [*values, "x"]
+    elif case == "c":
+        names, row = ["_COL_0"], values[:1]
+    else:
+        names, row = list(OAG_COLUMNS), values
+    path = write_parquet_columns(tmp_path / "bad.parquet", names, [row])
+    with pytest.raises(DataLoadError) as exc_info:
+        loader.load_flights(cur, path)
+    message = str(exc_info.value)
+    assert f"unexpected OAG column count: {count}" in message
+    assert "expected 53" in message
+    assert _count_flights(cur) == 0
+
+
+@pytest.mark.parametrize("content", [b"not parquet", b""], ids=["text", "empty"])
+def test_ut_oag_012_parquetとして読めないファイル(loader, cur, tmp_path, content):
+    path = tmp_path / "broken.parquet"
+    path.write_bytes(content)
+    with pytest.raises(DataLoadError, match="failed to read OAG parquet schema") as exc_info:
+        loader.load_flights(cur, path)
+    assert isinstance(exc_info.value.__cause__, duckdb.Error)
+
+
+# --------------------------------------------------------------------------
+# 3-3. 除外条件
+# --------------------------------------------------------------------------
+
+
+def test_ut_oag_020_service_旅客便のコードは残す(loader, cur, tmp_path):
+    rows = [{"FLTNO": f"000{i + 1}", "SERVICE": s} for i, s in enumerate(["J", "S", "G", "Q", "C"])]
+    stats = _load(loader, cur, tmp_path, rows)
+    assert _count_flights(cur) == 5
+    assert _flight_numbers(cur) == {"JL1", "JL2", "JL3", "JL4", "JL5"}
+    assert stats.dropped_rows == 0
+
+
+@pytest.mark.parametrize("service", ["F", "A", "M", "U", "V", "X", "", "j"])
+def test_ut_oag_021_service_貨物陸上交通その他は除外する(loader, cur, tmp_path, caplog, service):
+    caplog.set_level(logging.INFO)
+    stats = _load(loader, cur, tmp_path, [{"SERVICE": service}])
+    assert _count_flights(cur) == 0
+    assert stats.filtered_rows == 0
+    assert stats.dropped_rows == 0
+    assert _rows_dropped_records(caplog) == []
+
+
+def test_ut_oag_022_operating_販売のみを除外し運航側と空欄は残す(loader, cur, tmp_path):
+    rows = [
+        {"FLTNO": "0001", "OPERATING": "N"},
+        {"FLTNO": "0002", "OPERATING": "O"},
+        {"FLTNO": "0003", "OPERATING": ""},
+    ]
+    _load(loader, cur, tmp_path, rows)
+    assert _flight_numbers(cur) == {"JL2", "JL3"}
+    assert _count_flights(cur) == 2
+
+
+@pytest.mark.parametrize(
+    ("genacft", "kept"),
+    [
+        ("TRN", False),
+        ("BUS", False),
+        ("LCH", False),
+        ("TRS", False),
+        ("789", True),
+        ("77W", True),
+        ("388", True),
+    ],
+)
+def test_ut_oag_023_genacft_列車バス等を除外する(loader, cur, tmp_path, genacft, kept):
+    _load(loader, cur, tmp_path, [{"GENACFT": genacft}])
+    assert _count_flights(cur) == (1 if kept else 0)
+
+
+def test_ut_oag_024_出発空港と到着空港が同じ行を除外する(loader, cur, tmp_path):
+    rows = [
+        {"FLTNO": "0001", "DEPAPT": "HND", "ARRAPT": "HND", "DEPCITY": "TYO", "ARRCITY": "TYO"},
+        {"FLTNO": "0002", "DEPAPT": "HND", "ARRAPT": "LHR"},
+    ]
+    _load(loader, cur, tmp_path, rows)
+    assert _flights(cur, "flight_number, origin_airport, destination_airport") == [("JL2", "HND", "LHR")]
+
+
+def test_ut_oag_025_除外対象の列がnullの行(loader, cur, tmp_path):
+    rows = [
+        {"FLTNO": "0001", "SERVICE": None},
+        {"FLTNO": "0002", "OPERATING": None},
+        {"FLTNO": "0003", "GENACFT": None},
+    ]
+    _load(loader, cur, tmp_path, rows)
+    assert _count_flights(cur) == 0
+
+
+# --------------------------------------------------------------------------
+# 3-4. 時刻・所要時間・日のずれ
+# --------------------------------------------------------------------------
+
+
+def test_ut_oag_030_出発到着時刻を分に変換する(loader, cur, tmp_path):
+    cases = [
+        ("0000", "2359", 0, 1439),
+        ("0001", "0100", 1, 60),
+        ("1000", "1500", 600, 900),
+        ("2225", "0355", 1345, 235),
+    ]
+    rows = [{"FLTNO": f"000{i + 1}", "DEPTIM": d, "ARRTIM": a} for i, (d, a, _, _) in enumerate(cases)]
+    _load(loader, cur, tmp_path, rows)
+    got = {r[0]: (r[1], r[2]) for r in _flights(cur, "flight_no, departure_minute, arrival_minute")}
+    for i, (_, _, dep, arr) in enumerate(cases):
+        assert got[str(i + 1)] == (dep, arr)
+
+
+def test_ut_oag_031_所要時間を分に変換する(loader, cur, tmp_path):
+    cases = [
+        ("00001", 1),
+        ("00059", 59),
+        ("00100", 60),
+        ("00930", 570),
+        ("01430", 870),
+        ("01435", 875),
+        ("10030", 6030),
+    ]
+    rows = [{"FLTNO": f"{i + 1:04d}", "ELPTIM": e} for i, (e, _) in enumerate(cases)]
+    _load(loader, cur, tmp_path, rows)
+    got = dict(_flights(cur, "flight_no, duration_minutes"))
+    for i, (_, minutes) in enumerate(cases):
+        assert got[str(i + 1)] == minutes
+
+
+def test_ut_oag_032_arrday_の変換(loader, cur, tmp_path):
+    cases = [("", 0), (None, 0), ("1", 1), ("2", 2), ("P", -1)]
+    rows = [{"FLTNO": f"000{i + 1}", "ARRDAY": a} for i, (a, _) in enumerate(cases)]
+    _load(loader, cur, tmp_path, rows)
+    got = dict(_flights(cur, "flight_no, arrival_day_offset"))
+    for i, (_, offset) in enumerate(cases):
+        assert got[str(i + 1)] == offset
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"DEPTIM": "ABCD"},
+        {"DEPTIM": "2400"},
+        {"ARRTIM": "2460"},
+        {"ARRTIM": "XX99"},
+        {"ELPTIM": "00000"},
+        {"ELPTIM": "ABCDE"},
+        {"ARRDAY": "3"},
+        {"ARRDAY": "X"},
+        {"DEPTIM": ""},
+        {"DEPTIM": None},
+    ],
+    ids=list("abcdefghij"),
+)
+def test_ut_oag_033_不正な時刻等の行は落とす(loader, cur, tmp_path, override):
+    stats = _load(loader, cur, tmp_path, [{"FLTNO": "0100", **override}])
+    assert _count_flights(cur) == 0
+    assert stats.filtered_rows == 1
+    assert stats.inserted_rows == 0
+    assert stats.dropped_rows == 1
+
+
+def test_ut_oag_034_境界値は落とされない(loader, cur, tmp_path, oag_main_path):
+    loader.load_flights(cur, oag_main_path)
+    cols = "departure_minute, arrival_minute, arrival_day_offset, duration_minutes"
+    m08 = _flights(cur, cols, "flight_number = 'JL72' AND destination_airport = 'HNL'")
+    m09 = _flights(cur, cols, "flight_number = 'JL0' AND destination_airport = 'HNL'")
+    m10 = _flights(cur, cols, "flight_number = 'JL1' AND destination_airport = 'HNL'")
+    assert m08 == [(360, 1080, -1, 420)]
+    assert [(r[0], r[1], r[2]) for r in m09] == [(0, 1439, 2)]
+    assert [(r[0], r[1], r[3]) for r in m10] == [(1439, 0, 1)]
+
+
+# --------------------------------------------------------------------------
+# 3-5. 項目の変換
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("fltno", "suffix", "flight_no", "flight_suffix", "flight_number"),
+    [
+        ("0043", None, "43", "", "JL43"),
+        ("0043", "", "43", "", "JL43"),
+        ("0043", "A", "43", "A", "JL43A"),
+        ("0000", "", "0", "", "JL0"),
+        ("0100", "", "100", "", "JL100"),
+        ("1234", "", "1234", "", "JL1234"),
+        ("9", "", "9", "", "JL9"),
+    ],
+)
+def test_ut_oag_040_便名の組み立て(
+    loader, cur, tmp_path, fltno, suffix, flight_no, flight_suffix, flight_number
+):
+    _load(loader, cur, tmp_path, [{"CARRIER": "JL", "FLTNO": fltno, "FLTSUFFX": suffix}])
+    assert _flights(cur, "flight_no, flight_suffix, flight_number") == [
+        (flight_no, flight_suffix, flight_number)
+    ]
+
+
+def test_ut_oag_041_同じ便名で区間が違う行は主キーで区別される(loader, cur, tmp_path):
+    rows = [
+        {"FLTNO": "0031", "DEPAPT": "HND", "DEPCITY": "TYO", "ARRAPT": "SIN", "ARRCITY": "SIN"},
+        {"FLTNO": "0031", "DEPAPT": "SIN", "DEPCITY": "SIN", "ARRAPT": "SYD", "ARRCITY": "SYD"},
+    ]
+    _load(loader, cur, tmp_path, rows)
+    assert _count_flights(cur) == 2
+
+
+def test_ut_oag_042_ターミナルの空文字はnullにする(loader, cur, tmp_path, oag_main_path):
+    loader.load_flights(cur, oag_main_path)
+    cols = "origin_terminal, destination_terminal"
+    assert _flights(cur, cols, "flight_number = 'JL43'") == [("3", "2")]
+    assert _flights(cur, cols, "flight_number = 'NH211'") == [(None, "2")]
+    assert _flights(cur, cols, "flight_number = 'BA8' AND origin_airport = 'NRT'") == [(None, None)]
+
+
+@pytest.mark.parametrize(
+    ("intapt", "expected"),
+    [
+        ("", []),
+        (None, []),
+        ("ANC", ["ANC"]),
+        ("ANC SEA", ["ANC", "SEA"]),
+        ("ANCSEA", ["ANC", "SEA"]),
+        ("AB", []),
+    ],
+)
+def test_ut_oag_043_経由地の抽出(loader, cur, tmp_path, intapt, expected):
+    _load(loader, cur, tmp_path, [{"INTAPT": intapt}])
+    assert _flights(cur, "via_airports") == [(expected,)]
+
+
+def test_ut_oag_043_main_の経由地(loader, cur, oag_main_path):
+    loader.load_flights(cur, oag_main_path)
+    assert _flights(cur, "via_airports", "flight_number = 'JL401'") == [(["ANC"],)]
+    assert _flights(cur, "via_airports", "flight_number = 'JL403'") == [(["ANC", "SEA"],)]
+
+
+@pytest.mark.parametrize(
+    ("dup", "expected"),
+    [
+        ("", []),
+        (None, []),
+        ("BA:0007", ["BA7"]),
+        ("BA:0007/AA:6003", ["BA7", "AA6003"]),
+        ("QF:0000", ["QF0"]),
+        ("BA:0007/AA:6003/QF:0100", ["BA7", "AA6003", "QF100"]),
+    ],
+)
+def test_ut_oag_044_コードシェアの変換(loader, cur, tmp_path, dup, expected):
+    _load(loader, cur, tmp_path, [{"DUPCARFL": dup}])
+    assert _flights(cur, "codeshares") == [(expected,)]
+
+
+def test_ut_oag_044_main_のコードシェア(loader, cur, oag_main_path):
+    loader.load_flights(cur, oag_main_path)
+    assert _flights(cur, "codeshares", "flight_number = 'JL43'") == [(["BA7", "AA6003"],)]
+    assert _flights(cur, "codeshares", "flight_number = 'NH211'") == [([],)]
+
+
+def test_ut_oag_045_その他の項目(loader, cur, oag_main_path):
+    loader.load_flights(cur, oag_main_path)
+    cols = "origin_city, destination_city, aircraft, distance_miles, stops, flight_date"
+    assert _flights(cur, cols, "flight_number = 'JL43'") == [("TYO", "LON", "789", 5959, 0, date(2023, 1, 5))]
+    m02 = _flights(cur, "aircraft, distance_miles", "flight_number = 'NH211'")
+    assert m02 == [("77W", None)]
+    m04 = _flights(cur, "stops, distance_miles", "flight_number = 'JL401'")
+    assert m04 == [(1, 6500)]
+
+
+# --------------------------------------------------------------------------
+# 3-6. 件数・ログ・後始末
+# --------------------------------------------------------------------------
+
+
+def test_ut_oag_050_読み込みの集計(loader, cur, oag_main_path):
+    stats = loader.load_flights(cur, oag_main_path)
+    assert stats == FlightsBuildStats(raw_rows=32, filtered_rows=21, inserted_rows=15)
+    assert stats.dropped_rows == 6
+    assert _count_flights(cur) == 15
+    numbers = _flight_numbers(cur)
+    forbidden = {f"JL{n}" for n in [*range(9001, 9012), *range(9101, 9107)]} | {"BA7"}
+    assert numbers.isdisjoint(forbidden)
+
+
+def test_ut_oag_051_落とした行があればwarningを出す(loader, cur, oag_main_path, caplog):
+    caplog.set_level(logging.INFO)
+    loader.load_flights(cur, oag_main_path)
+    records = _rows_dropped_records(caplog)
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert records[0].dropped_rows == 6
+
+
+@pytest.mark.parametrize("case", ["five_valid", "x01_only"])
+def test_ut_oag_052_落とした行がなければ_rows_dropped_を出さない(loader, cur, tmp_path, caplog, case):
+    caplog.set_level(logging.INFO)
+    if case == "five_valid":
+        rows = [{"FLTNO": f"000{i + 1}", "SERVICE": s} for i, s in enumerate(["J", "S", "G", "Q", "C"])]
+    else:
+        rows = [{"FLTNO": "9001", "SERVICE": "F"}]
+    stats = _load(loader, cur, tmp_path, rows)
+    assert _rows_dropped_records(caplog) == []
+    assert stats.dropped_rows == 0
+
+
+def test_ut_oag_053_読み込み後の後始末(loader, cur, oag_main_path):
+    loader.load_flights(cur, oag_main_path)
+    with pytest.raises(duckdb.CatalogException):
+        cur.execute("SELECT count(*) FROM oag_raw")
+    index_sql = "SELECT index_name FROM duckdb_indexes() WHERE table_name = 'flights'"
+    names = {r[0] for r in cur.execute(index_sql).fetchall()}
+    assert {"idx_flights_origin_dest", "idx_flights_destination"} <= names
+
+
+def test_ut_oag_054_主キーが重複する行(loader, cur, tmp_path):
+    rows = [{"FLTNO": "0043"}, {"FLTNO": "43"}]
+    with pytest.raises(duckdb.Error):
+        _load(loader, cur, tmp_path, rows)
+
+
+def test_ut_oag_055_行が0件のparquet(loader, cur, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    stats = _load(loader, cur, tmp_path, [])
+    assert stats == FlightsBuildStats(raw_rows=0, filtered_rows=0, inserted_rows=0)
+    assert stats.dropped_rows == 0
+    assert _rows_dropped_records(caplog) == []
+
+
+def test_ut_oag_056_特殊文字は値として扱われる(loader, cur, tmp_path):
+    carrier = "J'; DROP TABLE flights; --"
+    path = write_oag_parquet(
+        tmp_path / "data'; DROP TABLE x; --.parquet", [{"CARRIER": carrier, "FLTNO": "0001"}]
+    )
+    loader.load_flights(cur, path)
+    assert _flights(cur, "carrier") == [(carrier,)]
+    assert _count_flights(cur) == 1
+
+
+# --------------------------------------------------------------------------
+# 3-7. extract_location_codes
+# --------------------------------------------------------------------------
+
+
+def _location_rows() -> list[dict[str, str | None]]:
+    tyo = {"DEPCITY": "TYO", "DEPCTRY": "JP"}
+    lon = {"ARRAPT": "LHR", "ARRCITY": "LON", "ARRCTRY": "GB"}
+    return [
+        {"FLTNO": "0001", "DEPAPT": "HND", **tyo, **lon},
+        {"FLTNO": "0002", "DEPAPT": "HND", **tyo, **lon},
+        {
+            "FLTNO": "0003",
+            "DEPAPT": "LHR",
+            "DEPCITY": "LON",
+            "DEPCTRY": "GB",
+            "ARRAPT": "HND",
+            "ARRCITY": "TYO",
+            "ARRCTRY": "JP",
+        },
+        {
+            "FLTNO": "0004",
+            "DEPAPT": "LEJ",
+            "DEPCITY": "LEJ",
+            "DEPCTRY": "DE",
+            "ARRAPT": "HND",
+            "ARRCITY": "TYO",
+            "ARRCTRY": "JP",
+            "SERVICE": "F",
+        },
+        {"FLTNO": "0005", "DEPAPT": "NRT", **tyo, **lon},
+        {"FLTNO": "0006", "DEPAPT": "NRT", **tyo, **lon},
+        {"FLTNO": "0007", "DEPAPT": "NRT", "DEPCITY": "NRT", "DEPCTRY": "JP", **lon},
+    ]
+
+
+def test_ut_oag_060_地点マスタ用の抽出(loader, cur, tmp_path):
+    path = write_oag_parquet(tmp_path / "loc.parquet", _location_rows())
+    codes = loader.extract_location_codes(cur, path)
+    assert codes.airport_city_pairs == [
+        {"airport_code": "HND", "city_code": "TYO", "country": "JP", "n": 4},
+        {"airport_code": "LEJ", "city_code": "LEJ", "country": "DE", "n": 1},
+        {"airport_code": "LHR", "city_code": "LON", "country": "GB", "n": 6},
+        {"airport_code": "NRT", "city_code": "TYO", "country": "JP", "n": 2},
+        {"airport_code": "NRT", "city_code": "NRT", "country": "JP", "n": 1},
+    ]
+    assert codes.departure_counts == {"HND": 2, "LHR": 1, "NRT": 3}
+
+
+def test_ut_oag_061_抽出後も生データを削除し列数チェックを共有する(loader, tmp_path):
+    store_a = DataStore()
+    with store_a.loading_cursor() as cur_a:
+        path = write_oag_parquet(tmp_path / "loc.parquet", _location_rows())
+        loader.extract_location_codes(cur_a, path)
+        with pytest.raises(duckdb.CatalogException):
+            cur_a.execute("SELECT count(*) FROM oag_raw")
+
+    store_b = DataStore()
+    with store_b.loading_cursor() as cur_b:
+        values = [OAG_BASE[c] for c in OAG_COLUMNS][:52]
+        bad = write_parquet_columns(tmp_path / "bad.parquet", [f"_COL_{i}" for i in range(52)], [values])
+        with pytest.raises(DataLoadError, match="expected 53"):
+            loader.extract_location_codes(cur_b, bad)

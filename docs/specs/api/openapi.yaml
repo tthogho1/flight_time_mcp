@@ -1,0 +1,282 @@
+openapi: 3.0.3
+info:
+  title: flight-time-mcp HTTP API
+  description: |
+    OAG スケジュールデータ（2023-01-05 の 1 日分）から、区間の便一覧・飛行時間・地点検索・乗り継ぎ探索を提供する MCP サーバーの HTTP 入口。
+
+    本サーバーは MCP（Model Context Protocol）の **Streamable HTTP** トランスポートで動作する。
+    HTTP 上のエンドポイントは `/mcp`（MCP の JSON-RPC）と `/health`（ヘルスチェック）の 2 つだけで、
+    個々の機能は `/mcp` に送る JSON-RPC の `tools/call` で呼び出す。
+
+    **MCP ツールの入出力（JSON Schema）は本ファイルではなく、基本設計書 `docs/specs/basic-design.md` の「3-3. MCP ツール一覧」に記載する。**
+
+    サーバーは **ステートレスモード**（MCP セッションを保持しない）かつ **JSON レスポンスモード**（SSE を使わず
+    `application/json` で 1 回で返す）で動作する。
+  version: 1.0.0
+
+servers:
+  - url: http://localhost:8000
+    description: ローカル開発環境（認証キーは環境変数 MCP_API_KEY で指定）
+  - url: https://{distribution}.cloudfront.net
+    description: 本番環境（CloudFront → 内部 ALB → ECS）。独自ドメインは使わない
+    variables:
+      distribution:
+        default: dxxxxxxxxxxxxx
+        description: CloudFront ディストリビューションのドメイン名の先頭部分（Terraform の出力で確認する）
+
+paths:
+  /mcp:
+    post:
+      summary: MCP JSON-RPC リクエスト
+      description: |
+        MCP の JSON-RPC 2.0 メッセージを受け付ける。主に使うメソッドは次のとおり。
+
+        | メソッド | 用途 |
+        | --- | --- |
+        | `initialize` | プロトコルバージョンとサーバー情報の交換 |
+        | `notifications/initialized` | 初期化完了の通知（レスポンスは 202） |
+        | `tools/list` | 提供ツールの一覧と入力スキーマの取得 |
+        | `tools/call` | ツールの実行（`search_flights` / `get_flight_time` / `search_locations` / `find_connections`） |
+        | `ping` | 疎通確認 |
+
+        ツールの入力不正（範囲外の数値など）は JSON-RPC エラーではなく、`tools/call` の結果として
+        `isError: true` を返す（MCP の仕様に従う）。地点が見つからない・1 つに決まらない場合は
+        `isError: false` のまま、結果の `status` で知らせる（基本設計書 3-4 参照）。
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Accept
+          in: header
+          required: true
+          description: MCP クライアントは `application/json, text/event-stream` を送る
+          schema:
+            type: string
+            example: application/json, text/event-stream
+        - name: MCP-Protocol-Version
+          in: header
+          required: false
+          description: 初期化後のリクエストでクライアントが送る MCP プロトコルバージョン
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonRpcRequest'
+            examples:
+              toolsCall:
+                summary: 区間の便一覧（search_flights）を呼ぶ
+                value:
+                  jsonrpc: '2.0'
+                  id: 1
+                  method: tools/call
+                  params:
+                    name: search_flights
+                    arguments:
+                      origin: 東京
+                      destination: LHR
+      responses:
+        '200':
+          description: JSON-RPC レスポンス（リクエストの場合）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '202':
+          description: 通知（id なし）を受け付けた
+        '400':
+          description: JSON として解釈できない、または JSON-RPC の形式が不正
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonRpcResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '406':
+          description: Accept ヘッダーが不正
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+    get:
+      summary: サーバーからのストリーム（未対応）
+      description: |
+        ステートレスモードのため、サーバーからクライアントへの SSE ストリームは提供しない。認証が通れば常に 405 を返す。
+        （MCP SDK 2.3 はステートレス・JSON 応答モードでも GET でストリームを開いたままにするため、アプリ側で先に 405 を返す。
+        WebSocket のアップグレード要求もこの GET として扱われ、405 になる）
+      security:
+        - bearerAuth: []
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          description: 未対応
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: POST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                code: method_not_allowed
+                message: Use POST for MCP requests
+
+  /health:
+    get:
+      summary: ヘルスチェック
+      description: |
+        内部 ALB のターゲットヘルスチェック用（CloudFront 経由でも到達可能）。**認証不要。**
+        データ（OAG と地点マスタ）の読み込みが終わっていれば 200、読み込み中または失敗していれば 503 を返す。
+      security: []
+      responses:
+        '200':
+          description: 正常（リクエストを受け付けられる）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: ok
+                data_date: '2023-01-05'
+                flight_rows: 46444
+                location_rows: 3232
+        '503':
+          description: データ読み込み中、または読み込み失敗
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+              example:
+                status: loading
+
+components:
+  schemas:
+    JsonRpcRequest:
+      type: object
+      required: [jsonrpc, method]
+      properties:
+        jsonrpc:
+          type: string
+          enum: ['2.0']
+        id:
+          description: リクエスト ID。通知の場合は省略する
+          oneOf:
+            - type: string
+            - type: integer
+        method:
+          type: string
+          description: MCP のメソッド名
+          example: tools/call
+        params:
+          type: object
+          description: メソッドごとのパラメータ。`tools/call` の場合は `name`（ツール名）と `arguments`（ツール入力）
+          additionalProperties: true
+
+    JsonRpcResponse:
+      type: object
+      required: [jsonrpc]
+      properties:
+        jsonrpc:
+          type: string
+          enum: ['2.0']
+        id:
+          oneOf:
+            - type: string
+            - type: integer
+          nullable: true
+        result:
+          type: object
+          description: |
+            成功時の結果。`tools/call` の場合は MCP の CallToolResult
+            （`content`: テキスト表現、`structuredContent`: 構造化結果、`isError`: ツールエラーかどうか）
+          additionalProperties: true
+        error:
+          $ref: '#/components/schemas/JsonRpcError'
+
+    JsonRpcError:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: integer
+          description: JSON-RPC エラーコード（-32700 解析エラー、-32600 不正リクエスト、-32601 メソッドなし、-32602 パラメータ不正、-32603 内部エラー）
+        message:
+          type: string
+        data:
+          description: 追加情報
+          additionalProperties: true
+
+    HealthResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok, loading, error]
+        data_date:
+          type: string
+          format: date
+          description: OAG データの日付
+        flight_rows:
+          type: integer
+          description: 除外条件適用後の便データ件数
+        location_rows:
+          type: integer
+          description: 地点マスタ（空港）の件数
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: エラーコード
+          example: unauthorized
+        message:
+          type: string
+          description: エラーメッセージ
+
+  responses:
+    Unauthorized:
+      description: API キーがない、または一致しない
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            example: Bearer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: unauthorized
+            message: Invalid or missing API key
+    ServiceUnavailable:
+      description: データ読み込み中
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            code: not_ready
+            message: Data is still loading
+    InternalServerError:
+      description: サーバー内部エラー
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: 固定 API キー。本番では AWS Secrets Manager から ECS タスクの環境変数 MCP_API_KEY に注入する
+
+security:
+  - bearerAuth: []
