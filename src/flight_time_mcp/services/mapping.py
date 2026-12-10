@@ -1,4 +1,4 @@
-"""DB の行から結果モデルへの変換（詳細設計 2-5）。"""
+"""Convert DB rows to result models (detailed design 2-5)."""
 
 from collections.abc import Mapping
 from typing import Any
@@ -9,14 +9,14 @@ MINUTES_PER_DAY = 1440
 
 
 def minutes_to_hhmm(minutes: int) -> str:
-    """0 時からの分を HH:MM にする（例: 575 → 09:35）。"""
+    """Convert minutes since midnight to HH:MM (e.g. 575 -> 09:35)."""
     if not 0 <= minutes < MINUTES_PER_DAY:
         raise ValueError(f"minutes out of range: {minutes}")
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
 def row_to_flight(row: Mapping[str, Any], prefix: str = "") -> Flight:
-    """FLIGHT_COLUMNS を持つ行を Flight にする。prefix は乗り継ぎ SQL の l1_ / l2_ 用。"""
+    """Convert a row with FLIGHT_COLUMNS to a Flight. prefix is for the connection SQL's l1_ / l2_ columns."""
 
     def col(name: str) -> Any:
         return row[f"{prefix}{name}"]

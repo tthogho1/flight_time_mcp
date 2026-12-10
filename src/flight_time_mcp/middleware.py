@@ -1,6 +1,7 @@
-"""HTTP ミドルウェア（詳細設計 1-2）。
+"""HTTP middleware (detailed design 1-2).
 
-ストリーミング応答と相性が悪い BaseHTTPMiddleware は使わず、純粋な ASGI で書く（詳細設計 3-4）。
+Written as plain ASGI rather than BaseHTTPMiddleware, which works poorly with streaming responses
+(detailed design 3-4).
 """
 
 import hmac
@@ -21,7 +22,7 @@ HEALTH_PATH = "/health"
 
 
 class RequestContextMiddleware:
-    """リクエスト ID を採番してログに付け、X-Request-ID ヘッダーで返す。"""
+    """Assign a request ID, attach it to logs, and return it in the X-Request-ID header."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -63,7 +64,7 @@ class RequestContextMiddleware:
 
 
 class ApiKeyAuthMiddleware:
-    """Authorization: Bearer <API キー> を検証する。/health は対象外。"""
+    """Verify Authorization: Bearer <API key>. /health is exempt."""
 
     def __init__(self, app: ASGIApp, api_key: str) -> None:
         self.app = app
@@ -71,16 +72,16 @@ class ApiKeyAuthMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "websocket":
-            # WebSocket は提供しない。将来ルートを足しても認証なしで通らないよう、ここで拒否する
+            # WebSocket isn't offered. Reject it here so routes added later can't bypass authentication
             await send({"type": "websocket.close", "code": 1008})
             return
         if scope["type"] != "http" or scope.get("path") == HEALTH_PATH:
-            # lifespan と /health は認証しない
+            # lifespan and /health are not authenticated
             await self.app(scope, receive, send)
             return
 
         authorization = Headers(scope=scope).get("authorization", "")
-        # 「Bearer <キー>」（空白 1 つ）だけを受け付ける。余分な空白や文字があれば認証失敗
+        # Accept only "Bearer <key>" (one space). Any extra whitespace or characters fail authentication
         scheme, _, token = authorization.partition(" ")
         if scheme.lower() == "bearer" and hmac.compare_digest(token.encode(), self._expected):
             await self.app(scope, receive, send)
@@ -103,7 +104,7 @@ class ApiKeyAuthMiddleware:
 
 
 class ReadinessMiddleware:
-    """データの読み込みが終わるまでは 503 を返す。/health は対象外。"""
+    """Return 503 until data loading finishes. /health is exempt."""
 
     def __init__(self, app: ASGIApp, store: DataStore) -> None:
         self.app = app

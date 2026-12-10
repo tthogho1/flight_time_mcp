@@ -1,4 +1,4 @@
-"""区間の便一覧（F-01）と飛行時間（F-02）。"""
+"""Flight list for a route (F-01) and flight time (F-02)."""
 
 from flight_time_mcp import messages
 from flight_time_mcp.data import sql

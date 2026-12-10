@@ -1,4 +1,4 @@
-"""出発地・到着地の解決（F-01 / F-02 / O-01 で共通、基本設計 3-4）。"""
+"""Origin/destination resolution (shared by F-01 / F-02 / O-01, basic design 3-4)."""
 
 from dataclasses import dataclass
 from datetime import date
@@ -11,7 +11,7 @@ from flight_time_mcp.services.locations import LocationResolver
 
 @dataclass(frozen=True)
 class RouteResolution:
-    """出発地・到着地の解決結果。"""
+    """Result of resolving the origin and destination."""
 
     origin: Resolution
     destination: Resolution
@@ -19,7 +19,7 @@ class RouteResolution:
 
     @property
     def status(self) -> ResultStatus:
-        """解決できなかった方のステータス（location_not_found を優先）。両方解決できれば ok。"""
+        """Status of the side that failed to resolve (location_not_found first). ok if both resolved."""
         statuses = {self.origin.status, self.destination.status}
         for status in (ResultStatus.LOCATION_NOT_FOUND, ResultStatus.AMBIGUOUS_LOCATION):
             if status in statuses:
@@ -32,7 +32,7 @@ class RouteResolution:
 
     @property
     def note(self) -> str:
-        """解決できなかったときの note（MSG-N004 / N005）。"""
+        """Note to return when resolution fails (MSG-N004 / N005)."""
         notes = []
         for r in (self.origin, self.destination):
             if r.status is ResultStatus.LOCATION_NOT_FOUND:
@@ -50,7 +50,7 @@ class RouteResolution:
         return self.destination.location.airports
 
     def result_fields(self) -> dict[str, Any]:
-        """RouteResultBase の共通項目（data_date / origin / destination）。"""
+        """Common RouteResultBase fields (data_date / origin / destination)."""
         return {
             "data_date": self.data_date,
             "origin": self.origin.location,
@@ -58,7 +58,7 @@ class RouteResolution:
         }
 
     def unresolved_fields(self) -> dict[str, Any]:
-        """解決できなかったときに結果モデルへ渡す項目（status / note を含む）。"""
+        """Fields passed to the result model when resolution fails (including status / note)."""
         return {"status": self.status, "note": self.note, **self.result_fields()}
 
 

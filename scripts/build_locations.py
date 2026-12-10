@@ -1,10 +1,10 @@
-"""地点マスタ作成（B-01、詳細設計 1-9）。
+"""Build the location master (B-01, detailed design 1-9).
 
-使い方（プロジェクトのルートで実行。AWS の認証情報とインターネット接続が必要）:
+Usage (run from the project root; needs AWS credentials and internet access):
 
     uv run python scripts/build_locations.py
 
-出力: data/locations/{airports,cities,aliases}.csv。内容を確認してからコミットする。
+Output: data/locations/{airports,cities,aliases}.csv. Review the contents before committing.
 """
 
 import argparse
@@ -27,7 +27,7 @@ DEFAULT_MANUAL = ROOT / "scripts" / "data" / "manual_aliases.csv"
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build the location master CSVs (B-01)")
-    # 既定値はサーバーの設定（flight_time_mcp.config）と共通
+    # Defaults are shared with the server settings (flight_time_mcp.config)
     parser.add_argument("--oag-uri", default=os.environ.get("OAG_PARQUET_URI", DEFAULT_OAG_PARQUET_URI))
     parser.add_argument("--aws-region", default=os.environ.get("AWS_REGION", DEFAULT_AWS_REGION))
     parser.add_argument("--manual", type=Path, default=DEFAULT_MANUAL)
@@ -57,9 +57,9 @@ def main() -> int:
 
 
 def replace_master_files(data: MasterData, output: Path) -> None:
-    """3 つの CSV をまとめて置き換える。途中で失敗したら元のファイルに戻す。
+    """Replace the three CSVs together. On failure partway through, restore the original files.
 
-    同じファイルシステム上（出力先と同じ親ディレクトリ）で作業し、os.replace で入れ替える。
+    Works on the same filesystem (same parent directory as the output) and swaps files with os.replace.
     """
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".locations-", dir=output.parent) as tmp:

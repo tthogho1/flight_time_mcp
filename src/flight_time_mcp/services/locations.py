@@ -1,4 +1,4 @@
-"""地点の照合・解決（基本設計 3-4、詳細設計 1-6）。"""
+"""Location matching and resolution (basic design 3-4, detailed design 1-6)."""
 
 import logging
 import re
@@ -28,7 +28,7 @@ PARTIAL_MATCH_MIN_LENGTH = 2
 
 _CODE_PATTERN = re.compile(r"[a-z]{3}")
 
-# 名前の照合の段階（上から順に試し、1 件以上見つかったら次の段階は見ない）
+# Name matching stages (tried in order; once any match is found, later stages are skipped)
 _NAME_STAGES: tuple[tuple[MatchType, str], ...] = (
     (MatchType.EXACT, sql.ALIAS_EXACT),
     (MatchType.PREFIX, sql.ALIAS_PREFIX),
@@ -41,7 +41,7 @@ class LocationResolver:
         self._store = store
 
     def search_locations(self, query: str, limit: int) -> SearchLocationsResult:
-        """コードまたは名前から地点の候補を探す（F-03）。該当なしは空の一覧（status は ok）。"""
+        """Find location candidates by code or name (F-03). No match gives an empty list (status ok)."""
         q = self._normalize(query, "query")
         with self._store.cursor() as cur:
             candidates = self._match(cur, q)[:limit]
@@ -50,7 +50,7 @@ class LocationResolver:
         )
 
     def resolve(self, text: str, field: str = "location") -> Resolution:
-        """出発地・到着地の入力を 1 つの地点に解決する。"""
+        """Resolve an origin or destination input to a single location."""
         q = self._normalize(text, field)
         with self._store.cursor() as cur:
             candidates = self._match(cur, q)
@@ -83,7 +83,7 @@ class LocationResolver:
         return q
 
     def _match(self, cur: duckdb.DuckDBPyConnection, q: str) -> list[LocationCandidate]:
-        # 1. 英字 3 文字ならコードとして照合（都市を優先）
+        # 1. Three letters: match as a code (cities first)
         if _CODE_PATTERN.fullmatch(q):
             code = q.upper()
             for statement in (sql.CITY_BY_CODE, sql.AIRPORT_BY_CODE):
@@ -92,15 +92,15 @@ class LocationResolver:
                 if rows:
                     return [_to_candidate(rows[0], MatchType.CODE)]
 
-        # 2. 名前として照合（完全 → 前方 → 部分）
+        # 2. Match as a name (exact -> prefix -> substring)
         for match_type, statement in _NAME_STAGES:
             if match_type is MatchType.PARTIAL and len(q) < PARTIAL_MATCH_MIN_LENGTH:
                 break
             rows = fetch_dicts(cur, statement, {"q": q})
             _log_stage(q, match_type, len(rows))
             if rows:
-                # 完全一致の段階に限り、手作業の別名で当たった候補があればそれ以外を外す
-                # （例: 「ロンドン」→ LON、YXU は外す）。前方・部分一致は候補を広く返すため絞らない
+                # Only at the exact-match stage: if a manual alias matched, drop the other candidates
+                # (e.g. 「ロンドン」 -> LON, drop YXU). Prefix/substring stages stay broad
                 if match_type is MatchType.EXACT and any(r["manual_hit"] for r in rows):
                     rows = [r for r in rows if r["manual_hit"]]
                 return _merge_and_sort([_to_candidate(r, match_type) for r in rows])
@@ -129,7 +129,7 @@ def _to_candidate(row: dict[str, Any], match: MatchType) -> LocationCandidate:
 
 
 def _merge_and_sort(candidates: list[LocationCandidate]) -> list[LocationCandidate]:
-    """重複を除き、都市候補に属する空港候補を都市にまとめてから並べる。"""
+    """Deduplicate, group airport candidates under their city candidates, then sort."""
     unique: dict[tuple[LocationType, str], LocationCandidate] = {}
     for c in candidates:
         unique.setdefault((c.type, c.code), c)

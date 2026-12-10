@@ -1,4 +1,4 @@
-# flight-time-mcp（詳細設計 8-4）
+# flight-time-mcp (detailed design 8-4)
 FROM python:3.14-slim
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.6 /uv /bin/uv
@@ -6,7 +6,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.6 /uv /bin/uv
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 
-# 依存だけ先に入れて、ソース変更時のビルドを速くする
+# Install dependencies first so builds are fast when only the source changes
 COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --frozen --no-dev --no-install-project
 

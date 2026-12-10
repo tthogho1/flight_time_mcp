@@ -1,4 +1,4 @@
-"""/health（ALB のヘルスチェック用、詳細設計 1-8）。"""
+"""/health (for the ALB health check, detailed design 1-8)."""
 
 from collections.abc import Awaitable, Callable
 

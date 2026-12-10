@@ -1,4 +1,4 @@
-"""OurAirports の空港データ（パブリックドメイン、詳細設計 6-5）。"""
+"""OurAirports airport data (public domain, detailed design 6-5)."""
 
 import csv
 import io
@@ -8,7 +8,7 @@ from locations_builder.http import new_client, with_retry
 
 OURAIRPORTS_URL = "https://davidmegginson.github.io/ourairports-data/airports.csv"
 
-# 同じ IATA コードが複数あるときの優先順位（小さいほど優先）
+# Priority when several entries share an IATA code (lower wins)
 _TYPE_PRIORITY = {"large_airport": 0, "medium_airport": 1, "small_airport": 2}
 _OTHER_PRIORITY = 3
 _CLOSED_PRIORITY = 9
@@ -24,7 +24,7 @@ class OurAirport:
 
 
 def fetch_ourairports() -> dict[str, OurAirport]:
-    """IATA コード → 空港。同じコードが複数あれば優先順位で 1 件にする。"""
+    """IATA code -> airport. Duplicate codes are reduced to one by priority."""
     with new_client(timeout_seconds=60) as client:
         response = with_retry(lambda: client.get(OURAIRPORTS_URL), "OurAirports")
     return parse_ourairports(response.text)

@@ -1,4 +1,4 @@
-"""Wikidata の空港名・就航都市名（CC0、詳細設計 6-6）。"""
+"""Wikidata airport names and served-city names (CC0, detailed design 6-6)."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -8,7 +8,7 @@ from locations_builder.http import new_client, with_retry
 SPARQL_URL = "https://query.wikidata.org/sparql"
 BATCH_SIZE = 500
 
-# P238 = IATA 空港コード、P931 = 就航する都市、P576 = 廃止日
+# P238 = IATA airport code, P931 = place served, P576 = dissolved date
 _QUERY_TEMPLATE = """
 SELECT ?item ?iata (SAMPLE(?lja) AS ?labelJa) (SAMPLE(?len) AS ?labelEn)
        (SAMPLE(?cja) AS ?cityJa) (SAMPLE(?cen) AS ?cityEn) (SAMPLE(?d) AS ?dissolved)
@@ -48,13 +48,13 @@ class WikidataAirport:
 
 
 def fetch_wikidata(iata_codes: Iterable[str]) -> dict[str, WikidataAirport]:
-    """IATA コード → Wikidata の空港。OAG の空港コードを 500 件ずつに分けて問い合わせる。"""
+    """IATA code -> Wikidata airport. Queries OAG airport codes in batches of 500."""
     codes = sorted({c for c in iata_codes if c.isalnum() and len(c) == 3})
     items: list[WikidataAirport] = []
     with new_client(timeout_seconds=120) as client:
         for start in range(0, len(codes), BATCH_SIZE):
             batch = codes[start : start + BATCH_SIZE]
-            values = " ".join(f'"{c}"' for c in batch)  # c は英数字 3 文字のみ
+            values = " ".join(f'"{c}"' for c in batch)  # c is always 3 alphanumeric characters
             query = _QUERY_TEMPLATE % values
             response = with_retry(
                 lambda q=query: client.post(
@@ -92,7 +92,7 @@ def parse_bindings(bindings: list[dict]) -> list[WikidataAirport]:
 
 
 def choose_items(items: list[WikidataAirport]) -> dict[str, WikidataAirport]:
-    """同じ IATA コードに複数の項目があれば、廃止されていないもの → QID の小さいものを選ぶ。"""
+    """If several items share an IATA code, prefer one not dissolved, then the lowest QID."""
     best: dict[str, WikidataAirport] = {}
     for item in items:
         current = best.get(item.iata)

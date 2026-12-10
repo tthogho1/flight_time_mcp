@@ -1,6 +1,6 @@
-"""OAG スケジュールデータの取得と変換（詳細設計 4-2、6-2）。
+"""Fetch and transform the OAG schedule data (detailed design 4-2, 6-2).
 
-サーバーの起動時と、地点マスタ作成スクリプト（B-01）の両方から使う。
+Used both at server startup and by the location master build script (B-01).
 """
 
 import logging
@@ -21,7 +21,7 @@ from flight_time_mcp.errors import DataLoadError
 
 logger = logging.getLogger(__name__)
 
-# S3 が応答しないまま起動が止まらないようにする（要件 5-2-2: 起動 60 秒以内）
+# Keep startup from hanging if S3 doesn't respond (requirement 5-2-2: start within 60 seconds)
 _S3_CONFIG = Config(
     retries={"mode": "standard", "max_attempts": 3},
     connect_timeout=5,
@@ -37,16 +37,16 @@ class FlightsBuildStats:
 
     @property
     def dropped_rows(self) -> int:
-        """除外条件には合ったが、時刻などが不正で落とした行の数。"""
+        """Rows that passed the filters but were dropped for invalid values such as times."""
         return self.filtered_rows - self.inserted_rows
 
 
 @dataclass(frozen=True)
 class OagLocationCodes:
-    """地点マスタ作成（B-01）用の抽出結果。"""
+    """Extraction result for the location master build (B-01)."""
 
-    airport_city_pairs: list[dict[str, Any]]  # 除外前の全行。airport_code 順、出現回数の多い順
-    departure_counts: dict[str, int]  # 除外後の空港ごとの出発便数
+    airport_city_pairs: list[dict[str, Any]]  # All rows pre-filter; by airport_code, most frequent first
+    departure_counts: dict[str, int]  # Departures per airport after filtering
 
 
 class OagLoader:
@@ -54,7 +54,7 @@ class OagLoader:
         self._aws_region = aws_region
 
     def fetch(self, uri: str, workdir: Path) -> Path:
-        """OAG データを手元のファイルとして用意する。s3:// ならダウンロード、それ以外はローカルパス。"""
+        """Make the OAG data available as a local file: download if s3://, otherwise use the local path."""
         if not uri.startswith("s3://"):
             path = Path(uri)
             if not path.is_file():
@@ -74,7 +74,7 @@ class OagLoader:
         return dest
 
     def load_flights(self, cur: duckdb.DuckDBPyConnection, path: Path) -> FlightsBuildStats:
-        """Parquet を読み込んで flights を作り、索引を張る（サーバーの起動時用）。"""
+        """Read the Parquet, build flights and its indexes (for server startup)."""
         self._load_raw(cur, path)
         stats = self._build_flights(cur)
         cur.execute(sql.DROP_OAG_RAW)
@@ -83,7 +83,7 @@ class OagLoader:
         return stats
 
     def extract_location_codes(self, cur: duckdb.DuckDBPyConnection, path: Path) -> OagLocationCodes:
-        """Parquet から、地点マスタに必要な空港・都市の対応と出発便数を取り出す（B-01 用）。"""
+        """Extract the airport-city mapping and departure counts the location master needs (for B-01)."""
         self._load_raw(cur, path)
         self._build_flights(cur)
         codes = OagLocationCodes(
@@ -98,7 +98,7 @@ class OagLoader:
 
     @staticmethod
     def _load_raw(cur: duckdb.DuckDBPyConnection, path: Path) -> None:
-        """Parquet を oag_raw に読み込み、列名を割り当てる。"""
+        """Read the Parquet into oag_raw and assign column names."""
         params = {"path": str(path)}
         try:
             column_count = fetch_scalar(cur, sql.COUNT_PARQUET_COLUMNS, params)
@@ -112,7 +112,7 @@ class OagLoader:
 
     @staticmethod
     def _build_flights(cur: duckdb.DuckDBPyConnection) -> FlightsBuildStats:
-        """oag_raw から flights を作る（除外条件と型変換）。"""
+        """Build flights from oag_raw (filters and type conversion)."""
         cur.execute(sql.DDL_FLIGHTS)
         raw_rows = fetch_scalar(cur, sql.COUNT_OAG_RAW)
         filtered_rows = fetch_scalar(cur, sql.COUNT_OAG_FILTERED)

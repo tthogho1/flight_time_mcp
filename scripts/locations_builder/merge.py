@@ -1,8 +1,9 @@
-"""地点マスタの組み立て（B-01 の手順 4〜7、詳細設計 1-9）。
+"""Assemble the location master (B-01 steps 4-7, detailed design 1-9).
 
-名前の優先順位（空港・都市で共通）: 手作業の正式名（manual_aliases.csv の is_primary）→ 外部データ。
-外部データのうち、空港名は OurAirports → Wikidata、都市名は Wikidata の就航都市（行政区画名なら
-OurAirports の municipality）を使う。
+Name priority (same for airports and cities): manual primary name (is_primary in manual_aliases.csv)
+-> external data.
+From external data, airport names come from OurAirports -> Wikidata; city names from Wikidata's served city
+(or OurAirports' municipality when that is an administrative area name).
 """
 
 import csv
@@ -16,12 +17,13 @@ from locations_builder.oag_codes import OagAirport
 from locations_builder.ourairports import OurAirport
 from locations_builder.wikidata import WikidataAirport
 
-# 空港コード・ICAO コードのような別名は除く（コードでの照合は別に行うため）
+# Drop aliases that look like airport or ICAO codes (code matching is done separately)
 _CODE_LIKE = re.compile(r"^[A-Z0-9]{3,4}$")
 _MIN_ALIAS_LENGTH = 2
 
-# Wikidata の就航都市が行政区画名（例: Erie County、Bangkok Metropolitan Region）のときは、
-# 都市名として使わない。語で判定できないもの（例: Jabodetabek）は、municipality の別名と手作業の別名で補う
+# When Wikidata's served city is an administrative area (e.g. Erie County, Bangkok Metropolitan Region),
+# don't use it as the city name. Cases the word test can't catch (e.g. Jabodetabek) are covered
+# by municipality aliases and manual aliases
 _ADMIN_AREA_EN = re.compile(
     r"\b(county|municipality|region|district|prefecture|province|regency|governorate|oblast|"
     r"metropolitan|statistical area|department|borough|parish|census area)\b",
@@ -53,18 +55,18 @@ class MasterData:
 
 @dataclass
 class _CityNameVotes:
-    """都市ごとの名前の候補（空港 1 つにつき 1 票、同数なら便数の多い方）。"""
+    """Name candidates per city (one vote per airport; ties go to the one with more flights)."""
 
     en: list[tuple[str | None, int]] = field(default_factory=list)
     ja: list[tuple[str | None, int]] = field(default_factory=list)
     country: list[tuple[str | None, int]] = field(default_factory=list)
-    # 別名として残す Wikidata の就航都市名（行政区画名を含む元の表記）
+    # Wikidata served-city names kept as aliases (original spelling, including administrative areas)
     wikidata_names: set[str] = field(default_factory=set)
-    # 空港ごとの OurAirports の municipality（空港がないデータは None）
+    # OurAirports municipality per airport (None when the airport is missing there)
     municipalities: list[str | None] = field(default_factory=list)
 
     def unanimous_municipality(self) -> str | None:
-        """都市に属する空港の municipality がすべて同じなら、その名前。"""
+        """The municipality name, if every airport in the city has the same one."""
         names = set(self.municipalities)
         if len(names) == 1 and None not in names:
             return names.pop()
@@ -110,7 +112,7 @@ def _build_airports(
     primary: dict[tuple[str, str, str], str],
     data: MasterData,
 ) -> tuple[dict[str, dict], dict[str, _CityNameVotes]]:
-    """空港の行を作り、あわせて都市名の候補（票）を集める。"""
+    """Build the airport rows and collect city name candidates (votes) along the way."""
     airports: dict[str, dict] = {}
     votes: dict[str, _CityNameVotes] = defaultdict(_CityNameVotes)
 
@@ -148,7 +150,7 @@ def _build_airports(
 
 
 def _city_name_en(wd: WikidataAirport | None, oa: OurAirport | None) -> str | None:
-    """Wikidata の就航都市名。ない、または行政区画名なら OurAirports の municipality。"""
+    """Wikidata served-city name; OurAirports municipality if missing or an administrative area."""
     wikidata_name = wd.city_en if wd else None
     municipality = oa.municipality if oa else None
     if wikidata_name and not _ADMIN_AREA_EN.search(wikidata_name):
@@ -157,7 +159,7 @@ def _city_name_en(wd: WikidataAirport | None, oa: OurAirport | None) -> str | No
 
 
 def _city_name_ja(wd: WikidataAirport | None) -> str | None:
-    """Wikidata の就航都市名（日本語）。行政区画名なら使わない（英語名で検索できる）。"""
+    """Wikidata served-city name (Japanese). Skipped for admin areas (the English name still matches)."""
     name = wd.city_ja if wd else None
     if name and _ADMIN_AREA_JA.search(name):
         return None
@@ -165,7 +167,7 @@ def _city_name_ja(wd: WikidataAirport | None) -> str | None:
 
 
 def _vote(candidates: list[tuple[str | None, int]]) -> str | None:
-    """(名前, 便数) の候補から、空港の数が多い名前 → 便数の合計が多い名前を選ぶ。"""
+    """From (name, flights) candidates, pick the name with the most airports, then the most total flights."""
     count: Counter[str] = Counter()
     flights: Counter[str] = Counter()
     for name, n in candidates:
@@ -226,7 +228,7 @@ def _collect_aliases(
     manual: list[ManualAlias],
     data: MasterData,
 ) -> list[dict]:
-    """別名を集める（手作業 → 正式名 → Wikidata の別名 の順。重複は先に入れたものを残す）。"""
+    """Collect aliases (manual -> primary name -> Wikidata aliases; on duplicates the first one wins)."""
     aliases = _AliasCollector()
     for m in manual:
         known = airports if m.kind == "airport" else cities if m.kind == "city" else {}
@@ -249,12 +251,14 @@ def _collect_aliases(
         wikidata_names = votes[city_code].wikidata_names
         for name in (row["name_en"], row["name_ja"]):
             aliases.add(name, "city", city_code, "wikidata" if name in wikidata_names else "ourairports")
-        # Wikidata の就航都市名は元の表記（例: 東京都、Bangkok Metropolitan Region）も別名に残す
+        # Also keep Wikidata's original served-city spelling as an alias
+        # (e.g. 東京都, Bangkok Metropolitan Region)
         for name in sorted(votes[city_code].wikidata_names):
             aliases.add(name, "city", city_code, "wikidata")
-        # OurAirports の municipality は空港の所在地なので、都市の全空港で一致するときだけ別名にする
-        # （例: JKT は CGK・HLP とも Jakarta → 別名にする。TYO は Tokyo と Narita で不一致 → 入れない。
-        #  入れると「Narita」が都市 TYO に解決され、NRT を指定できなくなる）
+        # OurAirports municipality is the airport's location, so it becomes an alias only when
+        # all of the city's airports agree
+        # (e.g. JKT: CGK and HLP are both Jakarta -> alias. TYO: Tokyo vs Narita disagree -> skip.
+        #  Otherwise "Narita" would resolve to the city TYO and NRT could not be selected)
         aliases.add(votes[city_code].unanimous_municipality(), "city", city_code, "ourairports")
 
     return sorted(aliases.rows, key=lambda r: (r["kind"], r["code"], r["alias_norm"]))
@@ -267,7 +271,7 @@ MASTER_FILES = {"airports.csv": AIRPORT_FIELDS, "cities.csv": CITY_FIELDS, "alia
 
 
 def write_master(data: MasterData, directory: Path) -> None:
-    """3 つの CSV を書き出す（UTF-8、BOM なし、ヘッダーあり）。"""
+    """Write the three CSVs (UTF-8, no BOM, with header)."""
     directory.mkdir(parents=True, exist_ok=True)
     rows_by_file = {"airports.csv": data.airports, "cities.csv": data.cities, "aliases.csv": data.aliases}
     for name, fields in MASTER_FILES.items():

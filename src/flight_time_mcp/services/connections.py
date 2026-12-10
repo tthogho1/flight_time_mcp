@@ -1,4 +1,4 @@
-"""1 回乗り継ぎのルート探索（O-01、基本設計 3-3、詳細設計 1-7・4-4 SQL-C01）。"""
+"""One-stop connection search (O-01, basic design 3-3, detailed design 1-7, 4-4 SQL-C01)."""
 
 from typing import Any
 
