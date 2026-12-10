@@ -1,7 +1,7 @@
-"""DDL と SQL（詳細設計 4 章）。SQL はこのモジュールにだけ書く（詳細設計 3-4）。
+"""DDL and SQL (detailed design chapter 4). SQL is written only in this module (detailed design 3-4).
 
-入力値は必ず名前付きパラメータ（$name）で渡す。このモジュール内で文字列を組み立てているのは、
-定数（列名・照合条件）だけである。
+Input values are always passed as named parameters ($name). The only strings assembled in this module
+are built from constants (column names, match conditions).
 """
 
 from flight_time_mcp.data.oag_schema import OAG_COLUMNS
@@ -68,7 +68,7 @@ CREATE TABLE flights (
 )
 """
 
-# 索引（4-5）。INSERT の後に作る
+# Indexes (4-5). Created after the INSERT
 INDEXES_MASTER = (
     "CREATE INDEX idx_airports_city_code ON airports (city_code)",
     "CREATE INDEX idx_location_aliases_alias_norm ON location_aliases (alias_norm)",
@@ -79,21 +79,21 @@ INDEXES_FLIGHTS = (
 )
 
 # ---------------------------------------------------------------------------
-# OAG の読み込み（4-2）
+# Loading OAG (4-2)
 # ---------------------------------------------------------------------------
 
 COUNT_PARQUET_COLUMNS = r"""
 SELECT count(*) FROM parquet_schema($path) WHERE name LIKE '\_COL\_%' ESCAPE '\'
 """
 
-# SQL-L01: 列名の割り当て（列名は定数 OAG_COLUMNS から生成する）
+# SQL-L01: assign column names (generated from the OAG_COLUMNS constant)
 LOAD_OAG_RAW = (
     "CREATE OR REPLACE TEMP TABLE oag_raw AS SELECT "
     + ", ".join(f'_COL_{i} AS "{name}"' for i, name in enumerate(OAG_COLUMNS))
     + " FROM read_parquet($path)"
 )
 
-# 除外条件（Q-05 確定、基本設計 6-3）
+# Exclusion rules (Q-05 decided, basic design 6-3)
 _OAG_FILTER = """
   SERVICE IN ('J', 'S', 'G', 'Q', 'C')
   AND OPERATING <> 'N'
@@ -104,7 +104,7 @@ _OAG_FILTER = """
 COUNT_OAG_RAW = "SELECT count(*) FROM oag_raw"
 COUNT_OAG_FILTERED = "SELECT count(*) FROM oag_raw WHERE " + _OAG_FILTER
 
-# SQL-L02: flights の作成（除外条件と型変換）
+# SQL-L02: build flights (filters and type conversion)
 INSERT_FLIGHTS = (
     """
 INSERT INTO flights
@@ -150,7 +150,7 @@ ORDER BY DEPAPT, ARRAPT, dep_m
 DROP_OAG_RAW = "DROP TABLE IF EXISTS oag_raw"
 COUNT_FLIGHTS = "SELECT count(*) FROM flights"
 
-# 地点マスタ作成（B-01）用: 除外前の全行から 空港 → 都市・国 の対応を取る
+# For the location master build (B-01): airport -> city/country mapping from all rows before filtering
 OAG_AIRPORT_CITY_PAIRS = """
 SELECT airport_code, city_code, country, count(*) AS n FROM (
   SELECT DEPAPT AS airport_code, DEPCITY AS city_code, DEPCTRY AS country FROM oag_raw
@@ -161,14 +161,14 @@ GROUP BY ALL
 ORDER BY airport_code, n DESC
 """
 
-# B-01 用: 除外後の空港ごとの出発便数
+# For B-01: departures per airport after filtering
 FLIGHT_COUNTS_BY_AIRPORT = """
 SELECT origin_airport AS airport_code, count(*) AS departure_flight_count
 FROM flights GROUP BY ALL
 """
 
 # ---------------------------------------------------------------------------
-# 地点マスタの読み込み（4-3 SQL-L03）。空文字は NULL にする
+# Load the location master (4-3 SQL-L03). Empty strings become NULL
 # ---------------------------------------------------------------------------
 
 INSERT_CITIES = """
@@ -192,7 +192,7 @@ FROM read_csv($path, header = true, all_varchar = true, quote = '"', escape = '"
 
 COUNT_AIRPORTS = "SELECT count(*) FROM airports"
 
-# SQL-L04: 整合性確認（地点マスタにないコードの数）
+# SQL-L04: consistency check (number of codes missing from the location master)
 MASTER_MISMATCH = """
 SELECT
   (SELECT count(DISTINCT origin_airport) FROM flights f
@@ -205,11 +205,11 @@ SELECT
      WHERE NOT EXISTS (SELECT 1 FROM cities c WHERE c.city_code = f.destination_city))
 """
 
-# SQL-L05: データの日付
+# SQL-L05: data date
 DATA_DATE_RANGE = "SELECT min(flight_date), max(flight_date) FROM flights"
 
 # ---------------------------------------------------------------------------
-# 便の検索（4-4）
+# Flight search (4-4)
 # ---------------------------------------------------------------------------
 
 FLIGHT_COLUMN_NAMES: tuple[str, ...] = (
@@ -237,7 +237,7 @@ _ROUTE_FILTER = """
 list_contains($origins, origin_airport) AND list_contains($destinations, destination_airport)
 """
 
-# SQL-F01: 便一覧
+# SQL-F01: flight list
 SEARCH_FLIGHTS = f"""
 SELECT {FLIGHT_COLUMNS}, count(*) OVER () AS total_count
 FROM flights
@@ -248,7 +248,7 @@ ORDER BY departure_minute, duration_minutes, carrier, flight_no
 LIMIT $limit
 """
 
-# SQL-F02a: 空港ペアごとの集計（直行便のみ）
+# SQL-F02a: stats per airport pair (direct flights only)
 FLIGHT_TIME_BY_PAIR = f"""
 SELECT origin_airport, destination_airport,
        count(*) AS nonstop_flight_count,
@@ -261,7 +261,7 @@ GROUP BY ALL
 ORDER BY nonstop_flight_count DESC, origin_airport, destination_airport
 """
 
-# SQL-F02b: 全体の集計（直行便のみ）
+# SQL-F02b: overall stats (direct flights only)
 FLIGHT_TIME_TOTAL = f"""
 SELECT count(*) AS nonstop_flight_count,
        min(duration_minutes) AS min_duration_minutes,
@@ -271,7 +271,7 @@ FROM flights
 WHERE {_ROUTE_FILTER} AND stops = 0
 """
 
-# SQL-F02c: 最短の便
+# SQL-F02c: shortest flight
 FASTEST_FLIGHT = f"""
 SELECT {FLIGHT_COLUMNS}
 FROM flights
@@ -280,7 +280,7 @@ ORDER BY duration_minutes, departure_minute, carrier, flight_no
 LIMIT 1
 """
 
-# SQL-C01: 乗り継ぎ（1 回）
+# SQL-C01: connections (one stop)
 _L1_COLUMNS = ", ".join(f"l1.{c} AS l1_{c}" for c in FLIGHT_COLUMN_NAMES)
 _L2_COLUMNS = ", ".join(f"l2.{c} AS l2_{c}" for c in FLIGHT_COLUMN_NAMES)
 
@@ -326,7 +326,7 @@ LIMIT $limit
 """
 
 # ---------------------------------------------------------------------------
-# 地点の照合（4-4 SQL-LOC01〜03）
+# Location matching (4-4 SQL-LOC01 to 03)
 # ---------------------------------------------------------------------------
 
 _CANDIDATE_CITY_SELECT = """
@@ -341,7 +341,7 @@ SELECT 'airport' AS type, a.airport_code AS code, a.city_code, a.name_en, a.name
        [a.airport_code] AS airports, a.departure_flight_count
 """
 
-# SQL-LOC01: コードとして照合（都市）
+# SQL-LOC01: match as a code (city)
 CITY_BY_CODE = f"""
 {_CANDIDATE_CITY_SELECT}
 FROM cities c LEFT JOIN airports a ON a.city_code = c.city_code
@@ -349,7 +349,7 @@ WHERE c.city_code = $code
 GROUP BY ALL
 """
 
-# SQL-LOC02: コードとして照合（空港）
+# SQL-LOC02: match as a code (airport)
 AIRPORT_BY_CODE = f"""
 {_CANDIDATE_AIRPORT_SELECT}
 FROM airports a
@@ -358,7 +358,7 @@ WHERE a.airport_code = $code
 
 
 def _alias_match_sql(condition: str) -> str:
-    # manual_hit: 手作業の別名（manual_aliases.csv）で当たったか。同じ段階では手作業の別名を優先する
+    # manual_hit: whether a manual alias (manual_aliases.csv) matched. Within a stage, manual aliases win
     return f"""
 WITH hits AS (
   SELECT kind, code, bool_or(source = 'manual') AS manual_hit
@@ -375,7 +375,7 @@ FROM hits h JOIN airports a ON h.kind = 'airport' AND a.airport_code = h.code
 """
 
 
-# SQL-LOC03: 名前として照合（段階ごと）
+# SQL-LOC03: match as a name (per stage)
 ALIAS_EXACT = _alias_match_sql("alias_norm = $q")
 ALIAS_PREFIX = _alias_match_sql("starts_with(alias_norm, $q)")
 ALIAS_PARTIAL = _alias_match_sql("contains(alias_norm, $q)")

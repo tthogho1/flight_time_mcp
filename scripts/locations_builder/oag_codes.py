@@ -1,6 +1,6 @@
-"""OAG データから、収録対象の空港・都市と出発便数を取り出す（B-01 の手順 1・2）。
+"""Extract the airports, cities and departure counts to include from the OAG data (B-01 steps 1-2).
 
-サーバーと同じ OagLoader を使い、除外条件を共通にする。
+Uses the same OagLoader as the server so the exclusion rules match.
 """
 
 import tempfile
@@ -20,14 +20,14 @@ class OagAirport:
 
 
 def extract_oag_codes(oag_uri: str, aws_region: str) -> dict[str, OagAirport]:
-    """空港コード → 都市コード・国・出発便数。組が複数あれば出現回数の多いものを使う。"""
+    """Airport code -> city code, country, departures. If several pairs exist, use the most frequent."""
     store = DataStore()
     loader = OagLoader(aws_region)
     with tempfile.TemporaryDirectory(prefix="flight-time-mcp-b01-") as workdir, store.loading_cursor() as cur:
         codes = loader.extract_location_codes(cur, loader.fetch(oag_uri, Path(workdir)))
 
     airports: dict[str, OagAirport] = {}
-    for row in codes.airport_city_pairs:  # airport_code 順、出現回数の多い順
+    for row in codes.airport_city_pairs:  # ordered by airport_code, then most frequent first
         code = row["airport_code"]
         if code in airports:
             continue

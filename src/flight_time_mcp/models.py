@@ -1,4 +1,4 @@
-"""ツールの結果モデルと列挙型（基本設計 3-3、詳細設計 2-2・5-2）。"""
+"""Tool result models and enums (basic design 3-3, detailed design 2-2, 5-2)."""
 
 from datetime import date
 from enum import StrEnum
@@ -97,7 +97,7 @@ class ResultBase(BaseModel):
     note: str = ""
 
     def result_count(self) -> int:
-        """ログに出す結果の件数。一覧を持つ結果モデルで上書きする。"""
+        """Number of results to log. Overridden by result models that hold a list."""
         return 0
 
 
@@ -142,7 +142,7 @@ class FindConnectionsResult(RouteResultBase):
 
 
 class Resolution(BaseModel):
-    """地点の解決結果（内部用。ツールの出力には含めない）。"""
+    """Location resolution result (internal; not included in tool output)."""
 
     status: ResultStatus
     location: ResolvedLocation

@@ -1,4 +1,4 @@
-"""地点マスタ CSV の読み込み（詳細設計 4-3、基本設計 5-2 FILE-02）。"""
+"""Load the location master CSVs (detailed design 4-3, basic design 5-2 FILE-02)."""
 
 from pathlib import Path
 
@@ -13,7 +13,7 @@ MASTER_FILES = ("cities.csv", "airports.csv", "aliases.csv")
 
 class LocationMasterLoader:
     def load(self, cur: duckdb.DuckDBPyConnection, directory: Path) -> int:
-        """3 つの CSV を読み込み、索引を作る。空港の件数を返す。"""
+        """Load the three CSVs and build indexes. Returns the number of airports."""
         missing = [name for name in MASTER_FILES if not (directory / name).is_file()]
         if missing:
             raise DataLoadError(f"location master files not found in {directory}: {', '.join(missing)}")

@@ -1,17 +1,17 @@
 """
-S3上のParquet形式データをDuckDBで読み込むサンプルスクリプト。
+Sample script that reads Parquet data on S3 with DuckDB.
 
-対象パス:
+Target path:
   s3://wikivoyage-bucket/pages/oag-export/data
 
-拡張子が付いていないファイル(例: part-00000, data_0001 など)でも
-Parquet形式であれば read_parquet() で読み込み可能です。
+Files without an extension (e.g. part-00000, data_0001) can still be
+read with read_parquet() as long as they are Parquet.
 """
 
 import duckdb
 
-# OAGスケジュールデータの正式なカラム名(Parquetファイル自体にはカラム名が
-# 保存されていないため、既知のスキーマ定義から明示的に割り当てる)
+# Official column names of the OAG schedule data (the Parquet files carry no
+# column names, so they are assigned explicitly from the known schema)
 OAG_COLUMNS = [
     "CARRIER", "CARRIER_CD_ICAO", "FLTNO", "FLTSUFFX", "DEPAPT",
     "DEP_PORT_CD_ICAO", "DEPTERM", "DEPCITY", "DEPCTRY", "ARRAPT",
@@ -31,13 +31,13 @@ OAG_COLUMNS = [
 def main():
     con = duckdb.connect()
 
-    # S3アクセスに必要な httpfs 拡張をインストール・ロード
+    # Install and load the httpfs extension needed for S3 access
     con.execute("INSTALL httpfs;")
     con.execute("LOAD httpfs;")
 
-    # IAMロールを使用する場合: CREDENTIAL_CHAIN プロバイダーが
-    # EC2インスタンスロール / ECSタスクロール / AssumeRole 等を自動検出します。
-    # (ローカル実行時は ~/.aws/credentials や AWS_PROFILE 環境変数も利用されます)
+    # With IAM roles: the CREDENTIAL_CHAIN provider automatically detects
+    # EC2 instance roles, ECS task roles, AssumeRole, etc.
+    # (When run locally, ~/.aws/credentials and AWS_PROFILE are also used)
     con.execute(
         """
         CREATE OR REPLACE SECRET s3_secret (
@@ -50,13 +50,13 @@ def main():
 
     base_path = "s3://wikivoyage-bucket/pages/oag-export/data"
 
-    # "data" 自体が単一のParquetファイル
+    # "data" itself is a single Parquet file
     query = f"SELECT * FROM read_parquet('{base_path}')"
 
     print(f"Running: {query}")
     df = con.execute(query).df()
 
-    # Parquet自体にはカラム名が無いため、既知のOAGスキーマ名を割り当てる
+    # Parquet has no column names, so assign the known OAG schema names
     if len(df.columns) == len(OAG_COLUMNS):
         df.columns = OAG_COLUMNS
     else:

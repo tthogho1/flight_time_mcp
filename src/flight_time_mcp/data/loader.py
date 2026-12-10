@@ -1,4 +1,4 @@
-"""起動時のデータ読み込みの全体制御（詳細設計 1-1）。"""
+"""Orchestrates data loading at startup (detailed design 1-1)."""
 
 import logging
 import tempfile
@@ -30,7 +30,7 @@ class DataLoader:
         self._master = master or LocationMasterLoader()
 
     def run(self, store: DataStore) -> LoadStats:
-        """OAG データと地点マスタを読み込み、store を READY にする。失敗時は DataLoadError。"""
+        """Load the OAG data and location master and mark the store READY. Raises DataLoadError on failure."""
         started = time.perf_counter()
         try:
             with (

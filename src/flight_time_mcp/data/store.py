@@ -1,4 +1,4 @@
-"""DuckDB 接続の保持と状態管理（詳細設計 2-5）。"""
+"""Holds the DuckDB connection and its state (detailed design 2-5)."""
 
 import logging
 import threading
@@ -17,7 +17,7 @@ from flight_time_mcp.errors import DataNotReadyError
 
 logger = logging.getLogger(__name__)
 
-# SQL 文 → 定数名（DEBUG ログの sql_id。詳細設計 3-3 のログレベル定義）
+# SQL text -> constant name (sql_id in DEBUG logs; log levels per detailed design 3-3)
 _SQL_IDS: dict[str, str] = {
     value: name for name, value in vars(sql_module).items() if name.isupper() and isinstance(value, str)
 }
@@ -31,7 +31,7 @@ class StoreState(StrEnum):
 
 @dataclass(frozen=True)
 class LoadStats:
-    """読み込み結果の集計。"""
+    """Summary of the load result."""
 
     data_date: date
     flight_rows: int
@@ -41,7 +41,7 @@ class LoadStats:
 
 @dataclass(frozen=True)
 class StoreSnapshot:
-    """ある時点の状態。1 回の代入で丸ごと入れ替えるため、読み手から一貫して見える。"""
+    """State at a point in time. Replaced whole in one assignment, so readers always see it consistently."""
 
     state: StoreState
     data_date: date | None = None
@@ -50,9 +50,9 @@ class StoreSnapshot:
 
 
 class DataStore:
-    """インメモリの DuckDB を保持し、リクエストごとにカーソルを払い出す。
+    """Holds the in-memory DuckDB and hands out a cursor per request.
 
-    DuckDB の接続はスレッド間で共有できないため、検索は必ず cursor() で得たカーソルで行う。
+    A DuckDB connection can't be shared across threads, so queries must always use a cursor from cursor().
     """
 
     def __init__(self, memory_limit: str = "512MB", threads: int = 2) -> None:
@@ -73,7 +73,7 @@ class DataStore:
 
     @contextmanager
     def loading_cursor(self) -> Iterator[duckdb.DuckDBPyConnection]:
-        """読み込み処理（DataLoader）専用のカーソル。READY になった後は使えない（テーブルは読み取り専用）。"""
+        """Cursor for the loader (DataLoader) only. Unavailable once READY (tables are read-only)."""
         if self.is_ready:
             raise RuntimeError("data is already loaded; tables are read-only")
         with self._new_cursor() as cur:
@@ -81,7 +81,7 @@ class DataStore:
 
     @contextmanager
     def cursor(self) -> Iterator[duckdb.DuckDBPyConnection]:
-        """検索用のカーソル。READY でなければ DataNotReadyError。"""
+        """Cursor for queries. Raises DataNotReadyError if not READY."""
         if not self.is_ready:
             raise DataNotReadyError("data is not loaded yet")
         with self._new_cursor() as cur:
@@ -111,7 +111,7 @@ class DataStore:
 def fetch_dicts(
     cur: duckdb.DuckDBPyConnection, sql: str, params: Mapping[str, Any] | None = None
 ) -> list[dict[str, Any]]:
-    """SQL を実行し、行を「列名 → 値」の辞書のリストで返す。"""
+    """Run SQL and return rows as a list of column-name -> value dicts."""
     started = time.perf_counter()
     cur.execute(sql, dict(params) if params else None)
     columns = [d[0] for d in cur.description]
@@ -121,7 +121,7 @@ def fetch_dicts(
 
 
 def fetch_scalar(cur: duckdb.DuckDBPyConnection, sql: str, params: Mapping[str, Any] | None = None) -> Any:
-    """1 行 1 列の結果を返す。"""
+    """Return a single-row, single-column result."""
     started = time.perf_counter()
     row = cur.execute(sql, dict(params) if params else None).fetchone()
     _log_sql(sql, params, 0 if row is None else 1, started)

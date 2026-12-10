@@ -1,4 +1,4 @@
-"""リトライ付きの HTTP 取得（詳細設計 6-5・6-6）。"""
+"""HTTP fetching with retries (detailed design 6-5, 6-6)."""
 
 import time
 from collections.abc import Callable
@@ -10,11 +10,11 @@ RETRY_WAITS_SECONDS = (2, 4, 8)
 
 
 def with_retry(request: Callable[[], httpx.Response], what: str) -> httpx.Response:
-    """request() を最大 3 回リトライする。429 は Retry-After に従って待つ。"""
+    """Retry request() up to 3 times. On 429, wait as Retry-After says."""
     last_error: Exception | None = None
     rate_limited = False
     for attempt, wait in enumerate((0, *RETRY_WAITS_SECONDS)):
-        # 直前が 429 なら Retry-After の分だけ待ったので、通常の待機は重ねない
+        # If the last response was 429 we already waited for Retry-After, so skip the normal backoff
         if wait and not rate_limited:
             time.sleep(wait)
         rate_limited = False
@@ -43,7 +43,7 @@ def with_retry(request: Callable[[], httpx.Response], what: str) -> httpx.Respon
 
 
 def _retry_after_seconds(value: str | None, default: int = 10, maximum: int = 120) -> int:
-    """Retry-After（秒数）を読む。日付形式など数値でなければ既定値にする。"""
+    """Read Retry-After (seconds). Fall back to the default if it is not a number (e.g. a date)."""
     try:
         return min(max(int(value or default), 0), maximum)
     except ValueError:

@@ -1,4 +1,4 @@
-"""エージェントに返すメッセージ（詳細設計 5-3）。エージェントが読むため英語にする。"""
+"""Messages returned to the agent (detailed design 5-3). In English because agents read them."""
 
 E001_EMPTY = '"{field}" must not be empty.'
 E002_CONNECTION_RANGE = (
@@ -19,5 +19,5 @@ N005_AMBIGUOUS = 'Location "{input}" is ambiguous. Choose one of the candidates 
 
 
 def join_notes(*notes: str) -> str:
-    """複数の note を空白 1 つで連結する（空のものは除く）。"""
+    """Join several notes with a single space (skipping empty ones)."""
     return " ".join(n for n in notes if n)

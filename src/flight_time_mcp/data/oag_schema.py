@@ -1,6 +1,7 @@
-"""OAG スケジュールデータの列定義（read_s3_parquet.py から移したもの）。
+"""Column definitions for the OAG schedule data (moved from read_s3_parquet.py).
 
-Parquet ファイル自体にはカラム名がない（_COL_0〜_COL_52）ため、既知のスキーマから順番に割り当てる。
+The Parquet files have no column names (_COL_0 to _COL_52), so names are assigned in order
+from the known schema.
 """
 
 OAG_COLUMNS: tuple[str, ...] = (
@@ -20,4 +21,4 @@ OAG_COLUMNS: tuple[str, ...] = (
 
 EXPECTED_OAG_COLUMN_COUNT = 53
 
-assert len(OAG_COLUMNS) == EXPECTED_OAG_COLUMN_COUNT  # noqa: S101 定義ミスを import 時に検出する
+assert len(OAG_COLUMNS) == EXPECTED_OAG_COLUMN_COUNT  # noqa: S101 catch definition mistakes at import time

@@ -1,8 +1,8 @@
-"""MCP ツールの定義（基本設計 3-2・3-3、詳細設計 2-5）。
+"""MCP tool definitions (basic design 3-2, 3-3, detailed design 2-5).
 
-ツール関数は入力スキーマを宣言して ToolRuntime.call を呼ぶだけにする（業務ロジックは services/ に置く）。
-各ツールは引数を 1 つの辞書（args）にまとめ、ログとサービス呼び出しの両方に同じ辞書を使う。
-そのため、サービスのメソッドの引数名はツールの引数名と一致させること。
+Tool functions only declare the input schema and call ToolRuntime.call (business logic lives in services/).
+Each tool packs its arguments into one dict (args) used for both logging and the service call.
+So service method parameter names must match the tool parameter names.
 """
 
 import logging
@@ -37,7 +37,7 @@ GET_FLIGHT_TIME = "get_flight_time"
 SEARCH_LOCATIONS = "search_locations"
 FIND_CONNECTIONS = "find_connections"
 
-# 処理時間がこれを超えたら tool_call を WARNING にする（要件 5-2-2）
+# Log tool_call at WARNING when it takes longer than this (requirement 5-2-2)
 SLOW_THRESHOLD_MS = {
     SEARCH_FLIGHTS: 1000,
     GET_FLIGHT_TIME: 1000,
@@ -92,7 +92,7 @@ Location = Annotated[
 
 
 class ToolRuntime:
-    """ツール呼び出しの共通処理（スレッド実行、計測、ログ、例外の変換）。"""
+    """Shared tool-call handling (thread execution, timing, logging, exception mapping)."""
 
     def __init__(
         self,
@@ -107,10 +107,10 @@ class ToolRuntime:
         self.connection_service = connection_service
 
     async def call[R: ResultBase](self, tool: str, args: dict[str, Any], fn: Callable[..., R]) -> R:
-        """fn(**args) をスレッドで実行する。args はそのままログにも出す。"""
+        """Run fn(**args) in a thread. args is also logged as-is."""
         started = time.perf_counter()
         try:
-            # DuckDB の処理はイベントループで実行しない。contextvars（request_id）は引き継がれる
+            # Keep DuckDB work off the event loop. contextvars (request_id) carry over
             result = await anyio.to_thread.run_sync(lambda: fn(**args))
         except InvalidArgumentError as e:
             self._log(tool, args, started, status="invalid_argument", message=str(e))

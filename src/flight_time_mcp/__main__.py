@@ -1,4 +1,4 @@
-"""エントリーポイント: python -m flight_time_mcp"""
+"""Entry point: python -m flight_time_mcp"""
 
 import logging
 import sys
@@ -14,13 +14,13 @@ logger = logging.getLogger("flight_time_mcp")
 
 
 def main() -> int:
-    # 設定の検証エラーも JSON で出せるよう、Settings を読む前に既定のレベルで設定しておく。
-    # LOG_LEVEL がここで不正な値でも落ちないよう、環境変数は読まない（検証後に設定し直す）
+    # Configure logging at the default level before reading Settings, so validation errors are JSON too.
+    # Don't read env vars here so a bad LOG_LEVEL can't crash this step (reconfigured after validation)
     configure_logging(DEFAULT_LOG_LEVEL)
     try:
         settings = Settings()
     except ValidationError as e:
-        # 入力値（API キーを含みうる）は出さず、項目名と理由だけを出す
+        # Log only field names and reasons, never the input values (they may contain the API key)
         problems = [{"field": ".".join(map(str, err["loc"])), "reason": err["msg"]} for err in e.errors()]
         logger.critical(
             "invalid configuration",
@@ -35,7 +35,7 @@ def main() -> int:
         host=settings.host,
         port=settings.port,
         access_log=False,
-        log_config=None,  # configure_logging の JSON 出力を使う
+        log_config=None,  # use the JSON output from configure_logging
         timeout_graceful_shutdown=10,
     )
     return 0
