@@ -229,7 +229,7 @@ def test_it_lmb_009_ourairportsにない空港(b01):
     cgo = _by_key(_rows(run, "airports.csv"), "airport_code")["CGO"]
     assert (cgo["name_en"], cgo["name_ja"], cgo["departure_flight_count"]) == ("", "", "0")
     assert cgo["city_code"] == "CGO"
-    assert re.search(r"OurAirports にない空港: \d+ 件\s*\[[^\]]*'CGO'", run.stdout)
+    assert re.search(r"Airports not in OurAirports: \d+\s*\[[^\]]*'CGO'", run.stdout)
 
     conn = duckdb.connect(":memory:")
     try:
@@ -245,7 +245,7 @@ def test_it_lmb_010_wikidataに日本語名がない空港(b01):
 
     sin = _by_key(_rows(run, "airports.csv"), "airport_code")["SIN"]
     assert (sin["name_en"], sin["name_ja"]) == ("Singapore Changi Airport", "")
-    match = re.search(r"日本語名がない空港: (\d+) 件", run.stdout)
+    match = re.search(r"Airports without a Japanese name: (\d+)", run.stdout)
     assert match
     assert int(match.group(1)) >= 2  # SIN と CGO
     assert run.rc == 0
@@ -337,7 +337,7 @@ def test_it_lmb_014_ourairportsの失敗が続く場合(b01, ds_loc_dir):
     assert world.sleeps == [2, 4, 8]  # リトライは最大 3 回
     assert len(world.ourairports_requests) == 4
     assert world.wikidata_requests == []
-    assert "外部データの取得に失敗" in run.stderr
+    assert "Failed to fetch external data" in run.stderr
 
 
 def test_it_lmb_015_wikidataの429への対応(b01):
@@ -529,17 +529,17 @@ def test_it_lmb_022_標準出力の集計(monkeypatch, b01):
 
     out = run.stdout
     assert run.rc == 0
-    assert "空港 7 件、都市 6 件" in out
-    assert re.search(r"airports\.csv\s*:\s*7 件", out)
-    assert re.search(r"cities\.csv\s*:\s*6 件", out)
-    aliases = re.search(r"aliases\.csv\s*:\s*(\d+) 件", out)
+    assert "7 airports, 6 cities" in out
+    assert re.search(r"airports\.csv\s*:\s*7 rows", out)
+    assert re.search(r"cities\.csv\s*:\s*6 rows", out)
+    aliases = re.search(r"aliases\.csv\s*:\s*(\d+) rows", out)
     assert aliases
     assert int(aliases.group(1)) == len(_rows(run, "aliases.csv"))
-    assert re.search(r"日本語名がない空港: 2 件", out)  # SIN と CGO
-    cities_without_ja = re.search(r"日本語名がない都市: (\d+) 件", out)
+    assert re.search(r"Airports without a Japanese name: 2", out)  # SIN と CGO
+    cities_without_ja = re.search(r"Cities without a Japanese name: (\d+)", out)
     assert cities_without_ja
     assert int(cities_without_ja.group(1)) >= 1  # CGO
-    assert re.search(r"OurAirports にない空港: 1 件\s*\['CGO'\]", out)
+    assert re.search(r"Airports not in OurAirports: 1\s*\['CGO'\]", out)
     for text in ("bindings", "sparql-results", "Old Haneda Field", *dummies.values()):
         assert text not in out
         assert text not in run.stderr
