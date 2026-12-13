@@ -3,15 +3,16 @@
 | 項目 | 内容 |
 |---|---|
 | 作成日 | 2026-12-02 |
-| 更新日 | 2026-12-13（`AWS_REGION` の形式検証 UT-CFG-014 を追加、ライブラリロガーの一覧から boto3・botocore・s3transfer を削除（UT-LOG-023）。開発時だけ DuckDB 拡張を自動インストールする環境変数 `DUCKDB_INSTALL_EXTENSIONS`（`duckdb_install_extensions`）に伴い、UT-CFG-001・007 を更新し UT-CFG-015 を追加） |
-| 入力資料 | `docs/specs/detailed-design.md` 0.3（1-1 起動、3-3 ログ設計（出力方式・リクエストトレーシング・ログレベル・項目・出力しないもの）、5-1 パラメータ一覧（環境変数。`DUCKDB_INSTALL_EXTENSIONS` を含む）、5-2 ログのイベント種別、9-1 起動時のログ設定） |
-| 対象 | `config.py` の `Settings`（検証・`public_dict`）と既定値の定数・`AWS_REGION_PATTERN`、`logging_setup.py` の `JsonFormatter`・`request_id_var`・`configure_logging` |
+| 更新日 | 2026-12-13（`OAG_PARQUET_URI` の必須化（既定値の廃止）に伴い、UT-CFG-001・007・013 を更新し UT-CFG-016・017 を追加。`AWS_REGION` の形式検証 UT-CFG-014 を追加、ライブラリロガーの一覧から boto3・botocore・s3transfer を削除（UT-LOG-023）。開発時だけ DuckDB 拡張を自動インストールする環境変数 `DUCKDB_INSTALL_EXTENSIONS`（`duckdb_install_extensions`）に伴い、UT-CFG-001・007 を更新し UT-CFG-015 を追加） |
+| 入力資料 | `docs/specs/detailed-design.md` 0.3（1-1 起動、2-3 Settings、2-4、3-3 ログ設計（出力方式・リクエストトレーシング・ログレベル・項目・出力しないもの）、5-1 パラメータ一覧（環境変数。`DUCKDB_INSTALL_EXTENSIONS` を含む）、5-2 ログのイベント種別、9-1 起動時のログ設定） |
+| 対象 | `config.py` の `Settings`（検証・`public_dict`）・`mask_uri`・既定値の定数・`AWS_REGION_PATTERN`、`logging_setup.py` の `JsonFormatter`・`request_id_var`・`configure_logging` |
 | 実行手段 | すべて pytest（`tests/unit/test_config.py`、`tests/unit/test_logging_setup.py`） |
 
 ## 1. テスト方針
 
 - `Settings` は環境変数だけから読み込まれる（`.env` ファイルは読まない）。テストは `monkeypatch` で環境変数を**すべて消してから**必要なものだけ設定し、実行環境（開発者のシェルや CI）の影響を受けない（冪等性）。
-- API キーを含む設定値の扱い（`SecretStr`、`repr` で隠す、ログに出さない）は、セキュリティ要件（設計 3-3「出力しないもの」）として個別に確認する。
+- 必須項目は `MCP_API_KEY` と `OAG_PARQUET_URI` の 2 つ。`OAG_PARQUET_URI` には既定値がなく、未設定・空文字は検証エラーになる（UT-CFG-016）。
+- API キーを含む設定値の扱い（`SecretStr`、`repr` で隠す、ログに出さない）は、セキュリティ要件（設計 3-3「出力しないもの」）として個別に確認する。OAG の場所（バケット名・キー）も起動ログには `mask_uri` で伏せた値だけを出す（UT-CFG-007・017）。
 - `AWS_REGION` は DuckDB の S3 シークレット作成に渡される値のため、形式を検証する（UT-CFG-014）。正常値と異常値の両方を確認し、SQL やホスト名として解釈されうる文字列が通らないことを確かめる。
 - `DUCKDB_INSTALL_EXTENSIONS`（`duckdb_install_extensions`）は開発時だけ DuckDB 拡張を自動インストールするための真偽値で、既定は `False`（本番では無効）。真偽値の各表記と不正値の拒否を確認する（UT-CFG-015）。
 - `JsonFormatter` は、`logging.LogRecord` を直接作って `format()` に渡すか、専用のロガーとハンドラーで確認する。時刻は `record.created` を固定して再現性を確保する。
@@ -21,8 +22,9 @@
 ## 2. テストデータ方針
 
 - 有効な API キーの例: `"k" * 32`（32 文字）。実際の API キー・認証情報は使わない。
+- OAG の場所のダミー URI: `s3://example-bucket/oag/data.parquet`（`tests/conftest.py` の `DUMMY_OAG_URI`）。実際のバケット名・キーは使わない。
 - 環境変数は次の名前を扱う（設計 5-1）: `MCP_API_KEY`、`OAG_PARQUET_URI`、`AWS_REGION`、`LOCATIONS_DIR`、`HOST`、`PORT`、`LOG_LEVEL`、`DUCKDB_MEMORY_LIMIT`、`DUCKDB_INSTALL_EXTENSIONS`。
-- ヘルパー `clean_env`: 上記の環境変数をすべて削除する（`DUCKDB_INSTALL_EXTENSIONS` を含む）。`make_settings(**env)` は `clean_env` の後に `env` を設定し、`Settings()` を返す。
+- ヘルパー `clean_env`: 上記の環境変数をすべて削除する（`DUCKDB_INSTALL_EXTENSIONS` を含む）。`make_settings(**env)` は `clean_env` の後に `env` を設定し、`Settings()` を返す。`OAG_PARQUET_URI` は必須のため、`env` に含まれていなければダミー URI を補う。`OAG_PARQUET_URI` が未設定の場合を確認するケース（UT-CFG-016）だけは、補わずに `Settings()` を直接呼ぶ。
 - `.env` を使うケースでは `tmp_path` に `.env` を作り、`monkeypatch.chdir(tmp_path)` する。
 
 ## 3. テストケース一覧
@@ -38,7 +40,7 @@
 
 ### 概要
 
-`MCP_API_KEY` だけを指定したとき、他の項目が設計 5-1 の既定値になることを確認する。
+必須項目 `MCP_API_KEY` と `OAG_PARQUET_URI` だけを指定したとき、`OAG_PARQUET_URI` は指定した値がそのまま入り、他の項目が設計 5-1 の既定値になることを確認する。
 
 ### 前提条件
 
@@ -46,11 +48,11 @@
 
 ### 入力
 
-- `make_settings(MCP_API_KEY="k" * 32)`
+- `make_settings(MCP_API_KEY="k" * 32, OAG_PARQUET_URI="s3://example-bucket/oag/data.parquet")`
 
 ### 期待結果
 
-- `oag_parquet_uri == "s3://wikivoyage-bucket/pages/oag-export/data"`
+- `oag_parquet_uri == "s3://example-bucket/oag/data.parquet"`（指定した値がそのまま入る。既定値ではない）
 - `aws_region == "ap-northeast-1"`、`host == "0.0.0.0"`、`port == 8000`、`log_level == "INFO"`、`duckdb_memory_limit == "512MB"`
 - `duckdb_install_extensions is False`（`bool` 型。本番で拡張を自動インストールしない既定）
 - `mcp_api_key.get_secret_value() == "k" * 32`
@@ -202,11 +204,11 @@
 
 ### 概要
 
-起動ログ（`startup`）に出す設定値から API キーが除かれ、その他が揃っていることを確認する（設計 5-2 `startup`「API キーは除く」）。開発時の拡張自動インストールが有効かどうかも起動ログから分かるよう、`duckdb_install_extensions` を含める。
+起動ログ（`startup`）に出す設定値から API キーが除かれ、その他が揃っていることを確認する（設計 5-2 `startup`「API キーは除く」）。開発時の拡張自動インストールが有効かどうかも起動ログから分かるよう、`duckdb_install_extensions` を含める。OAG の場所はバケット名・キーを含むため、`mask_uri` で伏せた値（`s3://***`）を出す。
 
 ### 前提条件
 
-- `make_settings(MCP_API_KEY="k" * 32, LOCATIONS_DIR="/data/locations", PORT="9000")`
+- `make_settings(MCP_API_KEY="k" * 32, OAG_PARQUET_URI="s3://example-bucket/oag/data.parquet", LOCATIONS_DIR="/data/locations", PORT="9000")`
 
 ### 入力
 
@@ -215,9 +217,10 @@
 ### 期待結果
 
 - キーの集合が `{oag_parquet_uri, aws_region, locations_dir, host, port, log_level, duckdb_memory_limit, duckdb_install_extensions}` と完全一致し、`mcp_api_key` を含まないこと
+- `oag_parquet_uri == "s3://***"`（バケット名・キーは出ない）であること
 - `locations_dir` が文字列（`"/data/locations"`）、`port` が `9000`（整数）、`duckdb_install_extensions` が `False`（真偽値）であること
 - `DUCKDB_INSTALL_EXTENSIONS=true` を加えた場合、`public_dict()["duckdb_install_extensions"] is True` であること
-- `json.dumps(settings.public_dict())` が例外なく成功し、出力に API キーの値が含まれないこと
+- `json.dumps(settings.public_dict())` が例外なく成功し、出力に API キーの値・`example-bucket` が含まれないこと
 
 ## UT-CFG-008 PORT の範囲
 
@@ -368,7 +371,7 @@
 
 ### 概要
 
-`Settings` と地点マスタ作成（B-01）が共通で使う既定値の定数を確認する（設計 5-1 定数「環境変数の既定値」）。
+`Settings` と地点マスタ作成（B-01）が共通で使う既定値の定数を確認する（設計 5-1 定数「環境変数の既定値」）。OAG の場所は必須で既定値を持たないため、`DEFAULT_OAG_PARQUET_URI` は存在しない。
 
 ### 前提条件
 
@@ -376,11 +379,13 @@
 
 ### 入力
 
-- `DEFAULT_OAG_PARQUET_URI`、`DEFAULT_AWS_REGION`、`DEFAULT_LOG_LEVEL`、`MIN_API_KEY_LENGTH`、`LOG_LEVELS`
+- `DEFAULT_AWS_REGION`、`DEFAULT_LOG_LEVEL`、`MIN_API_KEY_LENGTH`、`LOG_LEVELS`
+- `config` モジュールの `DEFAULT_OAG_PARQUET_URI` 属性
 
 ### 期待結果
 
-- `s3://wikivoyage-bucket/pages/oag-export/data`、`ap-northeast-1`、`INFO`、`32`、`{DEBUG, INFO, WARNING, ERROR, CRITICAL}`
+- `ap-northeast-1`、`INFO`、`32`、`{DEBUG, INFO, WARNING, ERROR, CRITICAL}`
+- `DEFAULT_OAG_PARQUET_URI` は存在しないこと（`hasattr(config, "DEFAULT_OAG_PARQUET_URI")` が `False`）
 
 ## UT-CFG-014 AWS_REGION の形式検証
 
@@ -450,6 +455,64 @@
 - 受け付ける場合、`Settings().duckdb_install_extensions` が上表のとおりの `bool`（`True` / `False`。文字列ではない）であること
 - エラーの場合、`pydantic.ValidationError` が発生し、エラーの対象に `duckdb_install_extensions` が含まれること
 - 環境変数名は大文字小文字を区別せず（UT-CFG-010）、`duckdb_install_extensions=true`（小文字）でも `True` になること
+
+## UT-CFG-016 OAG_PARQUET_URI が未設定・空文字（2026-12-13 追加）
+
+- **ID**: UT-CFG-016
+- **観点**: 異常値
+- **実行手段**: pytest
+- **理由**: -
+
+### 概要
+
+`OAG_PARQUET_URI` は必須で既定値がなく、未設定または空文字なら検証エラーになることを確認する（設計 5-1 の Settings の検証。`oag_parquet_uri: str = Field(min_length=1)`。起動時は CRITICAL `config_error` で終了コード 1 になるが、終了処理自体は `__main__` の責務）。
+
+### 前提条件
+
+- `clean_env` と有効な `MCP_API_KEY`（`"k" * 32`）。`make_settings` のダミー URI の補完は使わず、`Settings()` を直接呼ぶ
+
+### 入力
+
+| OAG_PARQUET_URI | 期待 |
+|---|---|
+| （未設定） | エラー |
+| `""`（空文字） | エラー |
+| `s3://example-bucket/oag/data.parquet` | 受け付ける（対照） |
+
+### 期待結果
+
+- エラーの場合、`pydantic.ValidationError` が発生し、エラーの項目（`loc`）が `oag_parquet_uri` だけであること（`mcp_api_key` など他の項目はエラーにならない）
+- 受け付ける場合、`oag_parquet_uri` が入力と等しいこと
+
+## UT-CFG-017 mask_uri（2026-12-13 追加）
+
+- **ID**: UT-CFG-017
+- **観点**: センシティブデータ
+- **実行手段**: pytest
+- **理由**: -
+
+### 概要
+
+`mask_uri` が、URL 形式（`scheme://…`）の文字列を `scheme://***` に伏せてバケット名・キー・ホストをログに出さず、`://` を含まないローカルパスはそのまま返すことを確認する（設計 2-3、3-3「出力しないもの」）。
+
+### 前提条件
+
+- なし（純粋関数）
+
+### 入力
+
+| uri | 期待する戻り値 |
+|---|---|
+| `s3://example-bucket/oag/data.parquet` | `s3://***` |
+| `s3://example-bucket` | `s3://***`（キーなし） |
+| `https://example.com/oag/data.parquet` | `https://***` |
+| `/data/oag.parquet` | `/data/oag.parquet`（そのまま） |
+| `oag.parquet` | `oag.parquet`（そのまま） |
+
+### 期待結果
+
+- 戻り値が上表のとおりであること
+- URL 形式の戻り値に `example-bucket`・`example.com` が含まれないこと
 
 ### 3-2. JsonFormatter / request_id_var
 

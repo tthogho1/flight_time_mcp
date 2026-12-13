@@ -53,9 +53,13 @@ def master_store(fx_master_dir: Path) -> DataStore:
     return store
 
 
+# テスト用のダミーの OAG の場所（実在のバケットではない。OAG_PARQUET_URI は必須の設定）
+DUMMY_OAG_URI = "s3://example-bucket/oag/data.parquet"
+
+
 def make_test_settings(**overrides: object) -> Settings:
     """環境変数に依存しない Settings。"""
-    values: dict[str, object] = {"mcp_api_key": "k" * 32}
+    values: dict[str, object] = {"mcp_api_key": "k" * 32, "oag_parquet_uri": DUMMY_OAG_URI}
     values.update(overrides)
     return Settings(**values)  # type: ignore[arg-type]
 

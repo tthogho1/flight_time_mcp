@@ -50,7 +50,7 @@ OAG の航空スケジュールデータ（S3 上の Parquet）をもとに、**
 
 | 項目 | 内容 |
 |---|---|
-| 置き場所 | `s3://wikivoyage-bucket/pages/oag-export/data`（Parquet 1 ファイル、リージョン `ap-northeast-1`） |
+| 置き場所 | `s3://<oag-bucket>/<oag-key>`（Parquet 1 ファイル、リージョン `ap-northeast-1`。実際の場所は環境変数 `OAG_PARQUET_URI` で指定し、リポジトリには書かない） |
 | 規模 | 109,179 行 × 53 列 |
 | 期間 | `FLIGHT_DATE` = 2023-01-05 の **1 日分のみ**。「代表的な 1 日のダイヤ」として扱う |
 | 範囲 | 航空会社 739 社、出発空港 3,232 か所（世界全体） |

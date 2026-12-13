@@ -15,6 +15,7 @@ from flight_time_mcp.data.oag import FlightsBuildStats, OagLoader
 from flight_time_mcp.data.oag_schema import EXPECTED_OAG_COLUMN_COUNT, OAG_COLUMNS
 from flight_time_mcp.data.store import DataStore
 from flight_time_mcp.errors import DataLoadError
+from tests.conftest import DUMMY_OAG_URI
 from tests.fixtures.make_fixtures import (
     OAG_BASE,
     oag_row,
@@ -22,7 +23,7 @@ from tests.fixtures.make_fixtures import (
     write_parquet_columns,
 )
 
-S3_URI = "s3://wikivoyage-bucket/pages/oag-export/data"
+S3_URI = DUMMY_OAG_URI
 
 
 @pytest.fixture

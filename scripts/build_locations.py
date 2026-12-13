@@ -2,7 +2,8 @@
 
 Usage (run from the project root; needs AWS credentials and internet access):
 
-    uv run python scripts/build_locations.py
+    OAG_PARQUET_URI=s3://<oag-bucket>/<oag-key> uv run python scripts/build_locations.py
+    # or: uv run python scripts/build_locations.py --oag-uri s3://<oag-bucket>/<oag-key>
 
 Output: data/locations/{airports,cities,aliases}.csv. Review the contents before committing.
 """
@@ -19,7 +20,7 @@ from locations_builder.ourairports import fetch_ourairports
 from locations_builder.wikidata import fetch_wikidata
 from pydantic import TypeAdapter, ValidationError
 
-from flight_time_mcp.config import DEFAULT_AWS_REGION, DEFAULT_OAG_PARQUET_URI
+from flight_time_mcp.config import DEFAULT_AWS_REGION
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = ROOT / "data" / "locations"
@@ -39,8 +40,9 @@ def _env_flag(name: str) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build the location master CSVs (B-01)")
-    # Defaults are shared with the server settings (flight_time_mcp.config)
-    parser.add_argument("--oag-uri", default=os.environ.get("OAG_PARQUET_URI", DEFAULT_OAG_PARQUET_URI))
+    # Required: from --oag-uri or OAG_PARQUET_URI (no default, the data location is deployment-specific)
+    parser.add_argument("--oag-uri", default=os.environ.get("OAG_PARQUET_URI") or None)
+    # The region default is shared with the server settings (flight_time_mcp.config)
     parser.add_argument("--aws-region", default=os.environ.get("AWS_REGION", DEFAULT_AWS_REGION))
     parser.add_argument("--manual", type=Path, default=DEFAULT_MANUAL)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
@@ -51,6 +53,8 @@ def main() -> int:
         default=None,  # not given: read DUCKDB_INSTALL_EXTENSIONS (so the option wins over a bad value)
     )
     args = parser.parse_args()
+    if not args.oag_uri:
+        parser.error("the OAG data location is required: pass --oag-uri or set OAG_PARQUET_URI")
 
     print("1/4 Extracting airport and city codes from the OAG data")
     install_extensions = (

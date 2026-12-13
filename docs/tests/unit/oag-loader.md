@@ -164,11 +164,11 @@
 
 ### 入力
 
-- `OagLoader("ap-northeast-1").prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")`
+- `OagLoader("ap-northeast-1").prepare_source(mock_cur, "s3://example-bucket/oag/data.parquet")`
 
 ### 期待結果
 
-- 戻り値が入力の URI 文字列（`s3://wikivoyage-bucket/pages/oag-export/data`）と等しいこと
+- 戻り値が入力の URI 文字列（`s3://example-bucket/oag/data.parquet`）と等しいこと
 - `mock_cur.execute` の呼び出しが、次の順序・内容とちょうど一致すること（過不足・順序違いがないこと）
   1. `sql.DISABLE_EXTENSION_AUTOINSTALL`（`SET autoinstall_known_extensions = false`）
   2. `LOAD httpfs`
@@ -229,7 +229,7 @@ S3 の設定中に DuckDB が例外を送出した場合、`DataLoadError`（原
 | c | `SET http_timeout = 10` | `failed to configure S3 access` |
 | d | `sql.CREATE_S3_SECRET` | `failed to configure S3 access` |
 
-- 各ケースで `OagLoader("ap-northeast-1").prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")` を呼ぶ
+- 各ケースで `OagLoader("ap-northeast-1").prepare_source(mock_cur, "s3://example-bucket/oag/data.parquet")` を呼ぶ
 
 ### 期待結果
 
@@ -288,7 +288,7 @@ S3 の設定中に DuckDB が例外を送出した場合、`DataLoadError`（原
 | a | `LOAD httpfs` |
 | b | `LOAD aws` |
 
-- 各ケースで `OagLoader("ap-northeast-1")`（`install_extensions` 省略）と、明示的に `install_extensions=False` を渡した場合の両方で `prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")` を呼ぶ
+- 各ケースで `OagLoader("ap-northeast-1")`（`install_extensions` 省略）と、明示的に `install_extensions=False` を渡した場合の両方で `prepare_source(mock_cur, "s3://example-bucket/oag/data.parquet")` を呼ぶ
 
 ### 期待結果
 
@@ -320,7 +320,7 @@ S3 の設定中に DuckDB が例外を送出した場合、`DataLoadError`（原
 
 ### 入力
 
-- `prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")`
+- `prepare_source(mock_cur, "s3://example-bucket/oag/data.parquet")`
 
 ### 期待結果
 
@@ -351,7 +351,7 @@ S3 の設定中に DuckDB が例外を送出した場合、`DataLoadError`（原
 
 ### 入力
 
-- `prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")`
+- `prepare_source(mock_cur, "s3://example-bucket/oag/data.parquet")`
 
 ### 期待結果
 
@@ -377,7 +377,7 @@ S3 の設定中に DuckDB が例外を送出した場合、`DataLoadError`（原
 
 ### 入力
 
-- `prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")`
+- `prepare_source(mock_cur, "s3://example-bucket/oag/data.parquet")`
 
 ### 期待結果
 
@@ -410,7 +410,7 @@ INSTALL 自体の失敗（オフライン等）、または INSTALL 後の再 LO
 | c | `LOAD aws`（1 回目）と `INSTALL aws`（`httpfs` の LOAD は成功） | `failed to install the DuckDB aws extension` |
 | d | `LOAD aws`（1 回目）と、INSTALL 後の `LOAD aws`（2 回目） | `failed to install the DuckDB aws extension` |
 
-- 各ケースで `prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")` を呼ぶ
+- 各ケースで `prepare_source(mock_cur, "s3://example-bucket/oag/data.parquet")` を呼ぶ
 
 ### 期待結果
 

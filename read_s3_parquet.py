@@ -1,12 +1,16 @@
 """
 Sample script that reads Parquet data on S3 with DuckDB.
 
-Target path:
-  s3://wikivoyage-bucket/pages/oag-export/data
+Usage:
+  OAG_PARQUET_URI=s3://<oag-bucket>/<oag-key> uv run python read_s3_parquet.py
+  uv run python read_s3_parquet.py s3://<oag-bucket>/<oag-key>
 
 Files without an extension (e.g. part-00000, data_0001) can still be
 read with read_parquet() as long as they are Parquet.
 """
+
+import os
+import sys
 
 import duckdb
 
@@ -29,6 +33,10 @@ OAG_COLUMNS = [
 
 
 def main():
+    base_path = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("OAG_PARQUET_URI")
+    if not base_path:
+        sys.exit("Pass the Parquet location as an argument or set OAG_PARQUET_URI")
+
     con = duckdb.connect()
 
     # Install and load the httpfs extension needed for S3 access
@@ -48,13 +56,10 @@ def main():
         """
     )
 
-    base_path = "s3://wikivoyage-bucket/pages/oag-export/data"
+    query = "SELECT * FROM read_parquet($path)"
 
-    # "data" itself is a single Parquet file
-    query = f"SELECT * FROM read_parquet('{base_path}')"
-
-    print(f"Running: {query}")
-    df = con.execute(query).df()
+    print(f"Running: {query} (path={base_path})")
+    df = con.execute(query, {"path": base_path}).df()
 
     # Parquet has no column names, so assign the known OAG schema names
     if len(df.columns) == len(OAG_COLUMNS):

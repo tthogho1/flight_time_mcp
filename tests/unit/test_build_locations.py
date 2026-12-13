@@ -9,6 +9,7 @@ import build_locations
 import pytest
 from locations_builder.merge import MASTER_FILES, MasterData, build_master, write_master
 
+from tests.conftest import DUMMY_OAG_URI
 from tests.unit.builder_helpers import oa, oag, wd
 
 FILES = tuple(MASTER_FILES)
@@ -150,7 +151,7 @@ def main_env(tmp_path, monkeypatch):
     monkeypatch.setattr(build_locations, "extract_oag_codes", mocks.extract)
     monkeypatch.setattr(build_locations, "fetch_ourairports", mocks.ourairports)
     monkeypatch.setattr(build_locations, "fetch_wikidata", mocks.wikidata)
-    monkeypatch.delenv("OAG_PARQUET_URI", raising=False)
+    monkeypatch.setenv("OAG_PARQUET_URI", DUMMY_OAG_URI)  # 必須（既定値はない）
     monkeypatch.delenv("AWS_REGION", raising=False)
     monkeypatch.delenv("DUCKDB_INSTALL_EXTENSIONS", raising=False)
     monkeypatch.setattr(sys, "argv", ["build_locations.py", "--manual", str(manual), "--output", str(output)])
@@ -195,10 +196,7 @@ def test_ut_rep_012_main_wikidata_の取得失敗(main_env):
 
 def test_ut_rep_013_main_a_既定値(main_env):
     build_locations.main()
-    assert main_env.extract.call_args.args == (
-        "s3://wikivoyage-bucket/pages/oag-export/data",
-        "ap-northeast-1",
-    )
+    assert main_env.extract.call_args.args == (DUMMY_OAG_URI, "ap-northeast-1")
     assert main_env.extract.call_args.kwargs == {"install_extensions": False}
 
 
@@ -270,3 +268,23 @@ def test_ut_rep_013_main_k_環境変数が不正値で引数なし(main_env, mon
         build_locations.main()
     main_env.extract.assert_not_called()
     assert not main_env.output.exists()
+
+
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_ut_rep_013_main_l_oag_の場所がない(main_env, monkeypatch, capsys, value):
+    if value is None:
+        monkeypatch.delenv("OAG_PARQUET_URI", raising=False)
+    else:
+        monkeypatch.setenv("OAG_PARQUET_URI", value)
+    with pytest.raises(SystemExit) as exc_info:
+        build_locations.main()
+    assert exc_info.value.code == 2
+    assert "--oag-uri or set OAG_PARQUET_URI" in capsys.readouterr().err
+    main_env.extract.assert_not_called()
+
+
+def test_ut_rep_013_main_m_oag_の場所は引数だけでもよい(main_env, monkeypatch):
+    monkeypatch.delenv("OAG_PARQUET_URI", raising=False)
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--oag-uri", "/c/oag.parquet"])
+    assert build_locations.main() == 0
+    assert main_env.extract.call_args.args[0] == "/c/oag.parquet"

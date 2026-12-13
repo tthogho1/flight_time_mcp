@@ -319,6 +319,8 @@ classDiagram
     +port: int
     +log_level: str
     +duckdb_memory_limit: str
+    +duckdb_install_extensions: bool
+    +public_dict() dict
   }
 
   class DataStore {
@@ -528,7 +530,7 @@ classDiagram
 | クラス / 関数 | モジュール | 責務 | 主な依存 |
 | --- | --- | --- | --- |
 | `main()` | `__main__.py` | 設定の読み込み、ログ設定、uvicorn の起動 | `Settings`, `create_app` |
-| `Settings` | `config.py` | 環境変数の読み込みと検証（pydantic-settings） | — |
+| `Settings` | `config.py` | 環境変数の読み込みと検証（pydantic-settings）。`public_dict()` はログに出してよい設定値を返す（API キーを除き、OAG の場所は `mask_uri` で伏せる） | — |
 | `create_app()` | `app.py` | Starlette アプリの組み立て（ルート、ミドルウェア、lifespan） | `build_mcp`, ミドルウェア, `DataLoader` |
 | `build_mcp()` | `server.py` | `MCPServer` を作り、4 つのツールを登録する。ツール関数は `ToolRuntime.call` を呼ぶだけ | `ToolRuntime` |
 | `ToolRuntime` | `server.py` | ツール呼び出しの共通処理（スレッド実行、計測、ログ、例外の変換） | サービス 3 つ |
@@ -557,7 +559,7 @@ classDiagram
 
 | クラス / 関数 | モジュール | 責務 |
 | --- | --- | --- |
-| `main()` | `scripts/build_locations.py` | B-01 の全体制御 |
+| `main()` | `scripts/build_locations.py` | B-01 の全体制御。OAG の場所は `--oag-uri` → 環境変数 `OAG_PARQUET_URI` の順に決め、どちらもなければ `parser.error`（終了コード 2、メッセージ `the OAG data location is required: pass --oag-uri or set OAG_PARQUET_URI`）。空文字は未指定と同じ |
 | `fetch_ourairports()` | `scripts/locations_builder/ourairports.py` | OurAirports CSV の取得 |
 | `fetch_wikidata()` | `scripts/locations_builder/wikidata.py` | SPARQL の実行（6-5） |
 | `extract_oag_codes()` | `scripts/locations_builder/oag_codes.py` | OAG から空港・都市・国・便数を抽出（`flight_time_mcp.data.oag` を再利用）。キーワード専用引数 `install_extensions` を `OagLoader` に渡す。`main()` は `--install-extensions` / `--no-install-extensions` で指定し、指定がなければ環境変数 `DUCKDB_INSTALL_EXTENSIONS` を `Settings` と同じ規則（pydantic の真偽値）で読む |
@@ -575,7 +577,7 @@ classDiagram
 | ツール呼び出しの共通処理 `ToolRuntime.call` | `server.py` | 4 つのツール |
 | 出発地・到着地の解決 `resolve_route` | `services/resolution.py` | F-01、F-02、O-01 |
 | 結果の件数 `ResultBase.result_count()` | `models.py` | `ToolRuntime` のログ（各結果モデルで上書き） |
-| 既定値 `DEFAULT_OAG_PARQUET_URI`・`DEFAULT_AWS_REGION` | `config.py` | `Settings`、B-01 |
+| 既定値 `DEFAULT_AWS_REGION`（OAG の場所は既定値を持たない） | `config.py` | `Settings`、B-01 |
 
 ### 2-5. 主要メソッドの仕様
 
@@ -849,7 +851,7 @@ flight-time-mcp/
 | INFO | 正常の記録 | 対応不要 | `startup`、`data_loaded`（件数・所要時間）、`tool_call`（成功・地点なし・入力不正） |
 | WARNING | すぐには困らないが、続くと問題になる | 次に作業するときに確認する | `auth_failed`（キー漏えいや誤設定の兆候）、`tool_call` の `slow=true`、読み込み時に不正な行を除外した、`flights` のコードが地点マスタにない |
 | ERROR | ツールが失敗した | メール通知。当日中に確認する | `tool_error`（想定外の例外） |
-| CRITICAL | サーバーが動けない | メール通知。すぐに確認する（ECS の再起動が繰り返されていないか） | `config_error`（MCP_API_KEY がない）、`data_load_failed` |
+| CRITICAL | サーバーが動けない | メール通知。すぐに確認する（ECS の再起動が繰り返されていないか） | `config_error`（MCP_API_KEY・OAG_PARQUET_URI がないなど）、`data_load_failed` |
 
 #### ログに含める項目
 
@@ -868,7 +870,7 @@ flight-time-mcp/
 | `error_code` | 5-2 のエラーコード | エラー時 | |
 | `stack_trace` | 文字列 | ERROR / CRITICAL 時 | |
 
-**出力しないもの**: `Authorization` ヘッダー、API キー（`Settings.mcp_api_key` は `SecretStr` にし、`repr` で隠す）、AWS の認証情報。
+**出力しないもの**: `Authorization` ヘッダー、API キー（`Settings.mcp_api_key` は `SecretStr` にし、`repr` で隠す）、AWS の認証情報。起動ログ（`startup`）の OAG の場所は `mask_uri`（`config.py`）でバケットとキーを伏せる。読み込み失敗時のエラーメッセージ（`DataLoadError`）は原因の特定のため URI をそのまま含める。
 
 ```json
 {"timestamp":"2026-12-01T09:00:00.123Z","level":"INFO","request_id":"550e8400-e29b-41d4-a716-446655440000","event":"tool_call","message":"tool call completed","tool":"search_flights","arguments":{"origin":"東京","destination":"LHR","include_stops":false,"carrier":null,"limit":50},"status":"ok","result_count":4,"duration_ms":12,"slow":false}
@@ -1187,7 +1189,7 @@ DuckDB の ART 索引は等価条件の絞り込みに使われる。データ�
 | パラメータ名 | 説明 | 既定値 | 必須 | 本番の設定元 |
 | --- | --- | --- | --- | --- |
 | `MCP_API_KEY` | Bearer 認証の API キー（32 文字以上） | — | ○ | Secrets Manager（ECS タスク定義の `secrets`） |
-| `OAG_PARQUET_URI` | OAG データの場所。`s3://` またはローカルパス（テスト用） | `s3://wikivoyage-bucket/pages/oag-export/data` | | タスク定義 |
+| `OAG_PARQUET_URI` | OAG データの場所。`s3://<oag-bucket>/<oag-key>` またはローカルパス（テスト用）。空文字は不可。環境ごとに違うため既定値を持たず、実際の値はリポジトリに書かない | — | ○ | タスク定義（Terraform の `oag_bucket` / `oag_key` から組み立てる） |
 | `AWS_REGION` | AWS リージョン（S3 シークレットのリージョン。`ap-northeast-1` のような形式でなければ設定エラー） | `ap-northeast-1` | | タスク定義 |
 | `LOCATIONS_DIR` | 地点マスタ CSV のディレクトリ | `data/locations`（作業ディレクトリからの相対パス） | | コード（Docker イメージでは `ENV LOCATIONS_DIR=/app/data/locations`） |
 | `HOST` | 待ち受けアドレス | `0.0.0.0` | | — |
@@ -1196,7 +1198,7 @@ DuckDB の ART 索引は等価条件の絞り込みに使われる。データ�
 | `DUCKDB_MEMORY_LIMIT` | DuckDB のメモリ上限 | `512MB` | | — |
 | `DUCKDB_INSTALL_EXTENSIONS` | **開発専用**。`true` なら、httpfs・aws 拡張が読み込めないときに明示的に `INSTALL` してから読み込む（6-2）。値は真偽値（`true` / `false` / `1` / `0` など。不正な値は設定エラー） | `false` | | 設定しない（イメージに拡張が入っている） |
 
-`Settings` の検証: `MCP_API_KEY` が 32 文字未満なら CRITICAL `config_error` で終了する。
+`Settings` の検証: `MCP_API_KEY` が 32 文字未満、または `OAG_PARQUET_URI` が未設定・空文字なら CRITICAL `config_error` で終了する（ログには項目名と理由だけを出し、値は出さない）。
 
 **定数（コード内）**
 
@@ -1211,7 +1213,7 @@ DuckDB の ART 索引は等価条件の絞り込みに使われる。データ�
 | ツール名 | `SEARCH_FLIGHTS` / `GET_FLIGHT_TIME` / `SEARCH_LOCATIONS` / `FIND_CONNECTIONS` | `server.py`（デコレーター・`ToolRuntime.call`・`DESCRIPTIONS` で共通に使う） |
 | S3 読み込みのタイムアウト | `http_timeout` 10 秒、`http_retries` 2 回（初回＋再試行 2 回。応答がなければ約 30 秒で失敗） | `data/sql.py`（`S3_HTTP_TIMEOUT_SECONDS`・`S3_HTTP_RETRIES`） |
 | S3 シークレット名 | `oag_s3` | `data/sql.py`（`S3_SECRET_NAME`） |
-| 環境変数の既定値 | `DEFAULT_OAG_PARQUET_URI`、`DEFAULT_AWS_REGION`、`DEFAULT_LOG_LEVEL` | `config.py`（`Settings` と B-01 で共通） |
+| 環境変数の既定値 | `DEFAULT_AWS_REGION`、`DEFAULT_LOG_LEVEL`（`OAG_PARQUET_URI` は既定値なし） | `config.py`（`Settings` と B-01 で共通） |
 
 ### 5-2. コード一覧
 
@@ -1270,7 +1272,7 @@ DuckDB の ART 索引は等価条件の絞り込みに使われる。データ�
 
 | 値 | レベル | 出すタイミング |
 |---|---|---|
-| `startup` | INFO | 起動時（設定値。API キーは除く） |
+| `startup` | INFO | 起動時（設定値 `Settings.public_dict()`。API キーは除く。`oag_parquet_uri` は URL なら `s3://***` のようにスキーム以外を伏せる。ローカルパスはそのまま） |
 | `data_loaded` | INFO | 読み込み完了（各テーブルの件数、所要時間） |
 | `rows_dropped` | WARNING | 変換で不正な行を落とした |
 | `duckdb_extension_installed` | WARNING | 開発時（`DUCKDB_INSTALL_EXTENSIONS=true`）に、見つからない DuckDB 拡張をインストールした（`extension` に拡張名） |
@@ -1334,7 +1336,7 @@ DuckDB の ART 索引は等価条件の絞り込みに使われる。データ�
 
 | 項目 | 内容 |
 |---|---|
-| 接続先 | `s3://wikivoyage-bucket/pages/oag-export/data`（`OAG_PARQUET_URI`） |
+| 接続先 | `s3://<oag-bucket>/<oag-key>`（必須の環境変数 `OAG_PARQUET_URI`。実際の値はリポジトリに書かない） |
 | 操作 | 起動時のみ。DuckDB の `httpfs` 拡張が `read_parquet('s3://...')` で直接読む（`HeadObject` 相当の HEAD と、Range 付きの `GetObject`）。ファイルにはダウンロードしない。IAM は `s3:GetObject` だけで足りる |
 | プロトコル・形式 | HTTPS（VPC ゲートウェイエンドポイント経由）、Parquet |
 | 認証 | `CREATE SECRET (TYPE s3, PROVIDER credential_chain, REGION $region)`（`aws` 拡張）。ECS ではタスクロール、ローカルでは `AWS_PROFILE` や環境変数。リージョンは `AWS_REGION`（形式を `Settings` で検証し、SQL にはパラメータで渡す） |
@@ -1475,7 +1477,7 @@ infra/
 | `aws_region` | `ap-northeast-1` | |
 | `project` | `flight-time-mcp` | リソース名の接頭辞 |
 | `image_tag` | — | デプロイするイメージのタグ（Git のコミット SHA） |
-| `oag_bucket` / `oag_key` | `wikivoyage-bucket` / `pages/oag-export/data` | タスクロールの権限と `OAG_PARQUET_URI` |
+| `oag_bucket` / `oag_key` | —（必須。`terraform.tfvars` で指定し、コミットしない） | タスクロールの権限と `OAG_PARQUET_URI`（`s3://${oag_bucket}/${oag_key}`） |
 | `vpc_cidr` | `10.20.0.0/16` | |
 | `alarm_email` | `""` | 空ならアラーム通知を作らない |
 | `github_repository` | `""` | 空なら GitHub Actions 用のロールを作らない |
@@ -1496,7 +1498,7 @@ infra/
 | ECS サービス | 希望数 1、パブリック IP あり、`health_check_grace_period_seconds = 120`、`deployment_minimum_healthy_percent = 100`、`deployment_maximum_percent = 200`、デプロイサーキットブレーカー（ロールバック有効） |
 | タスクの SG | 受信: TCP 8000、ALB の SG からのみ。送信: すべて（S3・Secrets Manager・ECR・CloudWatch） |
 | タスク実行ロール | `AmazonECSTaskExecutionRolePolicy` ＋ 対象シークレットの `secretsmanager:GetSecretValue` |
-| タスクロール | `s3:GetObject`（`arn:aws:s3:::wikivoyage-bucket/pages/oag-export/data` のみ） |
+| タスクロール | `s3:GetObject`（`arn:aws:s3:::${oag_bucket}/${oag_key}` のみ） |
 | ECR | `scan_on_push = true`、タグ不変（`IMMUTABLE`）、ライフサイクルで最新 10 個を残す |
 | ロググループ | `/ecs/flight-time-mcp`、保持 30 日 |
 | メトリクスフィルター | `{ $.level = "ERROR" || $.level = "CRITICAL" }` → カスタムメトリクス `flight-time-mcp/Errors` |
@@ -1567,4 +1569,5 @@ CMD ["python", "-m", "flight_time_mcp"]
 | S3 のタイムアウト・読み込みスレッド | タイムアウトを付け（httpfs への変更後は `http_timeout` 10 秒・`http_retries` 2 回。コードレビュー・パフォーマンス）、シャットダウン時は読み込みスレッドを待たない（`abandon_on_cancel=True`） | 起動 60 秒以内の要件、シャットダウンの妨げ（コードレビュー・パフォーマンス） |
 | 構造の整理 | `services/resolution.py`（`resolve_route`）、`LocationResolver.search_locations`、`ResultBase.result_count()`、`StoreSnapshot`、`OagLoader.load_flights` / `extract_location_codes`、ツール名の定数 | 重複と暗黙の前提をなくす（コードレビュー・保守性） |
 | 開発時の拡張インストール | 環境変数 `DUCKDB_INSTALL_EXTENSIONS=true` のときだけ、読み込めない httpfs・aws 拡張を明示的にインストールする（6-2）。既定は無効で、本番では設定しない（2026-12-13、`changes/20261213-duckdb-dev-extension-install/`） | ローカル開発で手作業の `INSTALL` をなくす。実行時に拡張をダウンロードしないという本番の方針は変えない |
+| OAG の場所の必須化 | `OAG_PARQUET_URI` の既定値（実際のバケットとキー）を削除して必須の設定にし、B-01 も `--oag-uri` か環境変数を必須にした。起動ログでは場所を伏せる。設計書・README・テスト仕様書の例はプレースホルダー `s3://<oag-bucket>/<oag-key>` にした（2026-12-13、`changes/20261213-oag-uri-required/`） | 公開リポジトリに実際のデータの場所を載せない。設定し忘れたときに、気づかず特定のバケットを読みに行くのも防ぐ。Git の履歴は書き換えない（バケット名は秘密ではなく、守りはパブリックアクセスのブロックと IAM で行う） |
 | 認証失敗のレート制限 | アプリでは対応せず、CloudFront の AWS WAF（レートベースのルール）で対応する。次の機能（Terraform）のタスク（基本設計 BD-Q04） | アプリで持つより、入口でまとめて止めるほうが効果的（コードレビュー・セキュリティ） |

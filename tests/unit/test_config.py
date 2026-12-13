@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from flight_time_mcp import config
 from flight_time_mcp.config import Settings
+from tests.conftest import DUMMY_OAG_URI
 
 ENV_NAMES = (
     "MCP_API_KEY",
@@ -34,17 +35,24 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
 
 @pytest.fixture
 def make_settings(clean_env: pytest.MonkeyPatch):
-    def _make(**env: str) -> Settings:
+    """環境変数を設定して Settings を作る。
+
+    必須の OAG_PARQUET_URI は、指定がなければダミーを入れる（None を渡すと入れない）。
+    """
+
+    def _make(**env: str | None) -> Settings:
+        env = {"OAG_PARQUET_URI": DUMMY_OAG_URI, **env}
         for key, value in env.items():
-            clean_env.setenv(key, value)
+            if value is not None:
+                clean_env.setenv(key, value)
         return Settings()
 
     return _make
 
 
 def test_ut_cfg_001_必須項目だけを指定したときの既定値(make_settings):
-    s = make_settings(MCP_API_KEY="k" * 32)
-    assert s.oag_parquet_uri == "s3://wikivoyage-bucket/pages/oag-export/data"
+    s = make_settings(MCP_API_KEY="k" * 32, OAG_PARQUET_URI=DUMMY_OAG_URI)
+    assert s.oag_parquet_uri == DUMMY_OAG_URI
     assert s.aws_region == "ap-northeast-1"
     assert s.host == "0.0.0.0"  # noqa: S104
     assert s.port == 8000
@@ -140,6 +148,8 @@ def test_ut_cfg_007_public_dict(make_settings):
     dumped = json.dumps(d)
     assert "k" * 32 not in dumped
     assert d["duckdb_install_extensions"] is False
+    assert d["oag_parquet_uri"] == "s3://***"  # 実際のバケットとキーはログに出さない
+    assert "example-bucket" not in dumped
     with_flag = make_settings(MCP_API_KEY="k" * 32, DUCKDB_INSTALL_EXTENSIONS="true").public_dict()
     assert with_flag["duckdb_install_extensions"] is True
 
@@ -181,6 +191,7 @@ def test_ut_cfg_009_log_level_不正な値はエラー(make_settings, value):
 
 def test_ut_cfg_010_環境変数名は大文字小文字を区別しない(clean_env):
     clean_env.setenv("mcp_api_key", "k" * 32)
+    clean_env.setenv("oag_parquet_uri", DUMMY_OAG_URI)
     clean_env.setenv("port", "9001")
     s = Settings()
     assert s.mcp_api_key.get_secret_value() == "k" * 32
@@ -189,6 +200,7 @@ def test_ut_cfg_010_環境変数名は大文字小文字を区別しない(clean
 
 def test_ut_cfg_010_未知の環境変数は無視される(clean_env):
     clean_env.setenv("MCP_API_KEY", VALID_KEY)
+    clean_env.setenv("OAG_PARQUET_URI", DUMMY_OAG_URI)
     clean_env.setenv("UNRELATED_VAR", "1")
     clean_env.setenv("AWS_PROFILE", "dev")
     clean_env.setenv("HOME", "/x")
@@ -202,6 +214,7 @@ def test_ut_cfg_011_env_ファイルは読み込まない(clean_env, tmp_path):
     with pytest.raises(ValidationError):
         Settings()
     clean_env.setenv("MCP_API_KEY", VALID_KEY)
+    clean_env.setenv("OAG_PARQUET_URI", DUMMY_OAG_URI)
     assert Settings().port == 8000
 
 
@@ -251,13 +264,36 @@ def test_ut_cfg_015_duckdb_install_extensions_不正値(make_settings):
 
 def test_ut_cfg_015_duckdb_install_extensions_小文字の環境変数名(clean_env):
     clean_env.setenv("MCP_API_KEY", VALID_KEY)
+    clean_env.setenv("OAG_PARQUET_URI", DUMMY_OAG_URI)
     clean_env.setenv("duckdb_install_extensions", "true")
     assert Settings().duckdb_install_extensions is True
 
 
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_ut_cfg_016_oag_parquet_uri_は必須(make_settings, value):
+    with pytest.raises(ValidationError) as exc_info:
+        make_settings(MCP_API_KEY=VALID_KEY, OAG_PARQUET_URI=value)
+    assert [".".join(map(str, e["loc"])) for e in exc_info.value.errors()] == ["oag_parquet_uri"]
+
+
 def test_ut_cfg_013_既定値の定数():
-    assert config.DEFAULT_OAG_PARQUET_URI == "s3://wikivoyage-bucket/pages/oag-export/data"
+    # OAG の場所は環境ごとに違うため、既定値を持たない（リポジトリに実データの場所を書かない）
+    assert not hasattr(config, "DEFAULT_OAG_PARQUET_URI")
     assert config.DEFAULT_AWS_REGION == "ap-northeast-1"
     assert config.DEFAULT_LOG_LEVEL == "INFO"
     assert config.MIN_API_KEY_LENGTH == 32
     assert {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"} == set(config.LOG_LEVELS)
+
+
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        ("s3://example-bucket/oag/data.parquet", "s3://***"),
+        ("s3://example-bucket", "s3://***"),
+        ("https://example.com/oag.parquet", "https://***"),
+        ("/data/oag.parquet", "/data/oag.parquet"),
+        ("oag.parquet", "oag.parquet"),
+    ],
+)
+def test_ut_cfg_017_mask_uri(uri, expected):
+    assert config.mask_uri(uri) == expected

@@ -25,6 +25,7 @@ uv sync
 # DuckDB reads the OAG Parquet directly from S3 with its httpfs and aws extensions.
 # For local development, let the server install them on first start if they are missing
 export DUCKDB_INSTALL_EXTENSIONS=true
+export OAG_PARQUET_URI="s3://<your-bucket>/<path-to-oag-parquet>"   # required, no default
 export MCP_API_KEY="$(openssl rand -hex 32)"   # at least 32 characters
 uv run python -m flight_time_mcp
 ```
@@ -41,7 +42,7 @@ curl -s localhost:8000/health
 | Variable | Default | Description |
 |---|---|---|
 | `MCP_API_KEY` | (required) | API key for Bearer authentication (at least 32 characters) |
-| `OAG_PARQUET_URI` | `s3://wikivoyage-bucket/pages/oag-export/data` | Location of the OAG data (`s3://`, read directly by DuckDB httpfs, or a local path) |
+| `OAG_PARQUET_URI` | (required) | Location of the OAG data: `s3://<bucket>/<key>` (read directly by DuckDB httpfs) or a local path. There is no default; the server exits with `config_error` if it is missing |
 | `AWS_REGION` | `ap-northeast-1` | Region for the S3 credentials (must look like `ap-northeast-1`) |
 | `LOCATIONS_DIR` | `data/locations` | Directory with the location master CSVs |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | |
@@ -54,7 +55,7 @@ curl -s localhost:8000/health
 ```bash
 docker build -t flight-time-mcp .
 docker run --rm -p 8000:8000 \
-  -e MCP_API_KEY \
+  -e MCP_API_KEY -e OAG_PARQUET_URI \
   -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
   flight-time-mcp
 ```
@@ -96,7 +97,8 @@ async with httpx2.AsyncClient(headers=headers) as http:
 The CSVs in `data/locations/` are built from the OAG data, OurAirports (public domain), Wikidata (CC0) and hand-written aliases (`scripts/data/manual_aliases.csv`).
 
 ```bash
-uv run python scripts/build_locations.py
+OAG_PARQUET_URI="s3://<your-bucket>/<path-to-oag-parquet>" uv run python scripts/build_locations.py
+# or: uv run python scripts/build_locations.py --oag-uri "s3://<your-bucket>/<path-to-oag-parquet>"
 ```
 
 This needs AWS credentials and internet access. Check the summary printed at the end (locations without a Japanese name, airports missing from OurAirports), add entries to `manual_aliases.csv` if needed, and run it again.
@@ -106,5 +108,5 @@ This needs AWS credentials and internet access. Check the summary printed at the
 ```bash
 uv run ruff check . && uv run ruff format --check .
 uv run pytest                 # unit and integration tests
-uv run pytest -m aws          # tests against the real S3 data (needs AWS credentials)
+OAG_PARQUET_URI="s3://<your-bucket>/<path-to-oag-parquet>" uv run pytest -m aws   # real S3 data (needs AWS credentials; skipped if OAG_PARQUET_URI is unset)
 ```
