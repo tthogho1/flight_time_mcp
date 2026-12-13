@@ -3,9 +3,7 @@
 Uses the same OagLoader as the server so the exclusion rules match.
 """
 
-import tempfile
 from dataclasses import dataclass
-from pathlib import Path
 
 from flight_time_mcp.data.oag import OagLoader
 from flight_time_mcp.data.store import DataStore
@@ -23,8 +21,8 @@ def extract_oag_codes(oag_uri: str, aws_region: str) -> dict[str, OagAirport]:
     """Airport code -> city code, country, departures. If several pairs exist, use the most frequent."""
     store = DataStore()
     loader = OagLoader(aws_region)
-    with tempfile.TemporaryDirectory(prefix="flight-time-mcp-b01-") as workdir, store.loading_cursor() as cur:
-        codes = loader.extract_location_codes(cur, loader.fetch(oag_uri, Path(workdir)))
+    with store.loading_cursor() as cur:
+        codes = loader.extract_location_codes(cur, loader.prepare_source(cur, oag_uri))
 
     airports: dict[str, OagAirport] = {}
     for row in codes.airport_city_pairs:  # ordered by airport_code, then most frequent first

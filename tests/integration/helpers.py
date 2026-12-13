@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
@@ -20,9 +19,11 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import httpx2
 import pytest
 from mcp import ClientSession
@@ -32,6 +33,7 @@ from starlette.applications import Starlette
 from flight_time_mcp.app import create_app
 from flight_time_mcp.config import Settings
 from flight_time_mcp.data import oag as oag_module
+from flight_time_mcp.data import sql
 from flight_time_mcp.data.loader import DataLoader
 from flight_time_mcp.data.oag import OagLoader
 from flight_time_mcp.data.store import DataStore, StoreState
@@ -47,7 +49,7 @@ MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": 
 UUID4 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 
-_LIBRARY_LOGGERS = ("mcp", "botocore", "boto3", "s3transfer", "urllib3", "uvicorn", "httpx")
+_LIBRARY_LOGGERS = ("mcp", "urllib3", "uvicorn", "httpx")
 
 
 def tool_error_text(tool: str, message: str) -> str:
@@ -265,15 +267,15 @@ async def raw_tool(
 
 
 class BlockingOag(OagLoader):
-    """fetch で threading.Event を待たせて、読み込み（LOADING）を意図的に止める。"""
+    """prepare_source で threading.Event を待たせて、読み込み（LOADING）を意図的に止める。"""
 
     def __init__(self, aws_region: str, release: threading.Event) -> None:
         super().__init__(aws_region)
         self.release = release
 
-    def fetch(self, uri: str, workdir: Path) -> Path:
+    def prepare_source(self, cur: duckdb.DuckDBPyConnection, uri: str) -> str:
         self.release.wait(timeout=30)
-        return super().fetch(uri, workdir)
+        return super().prepare_source(cur, uri)
 
 
 def blocking_loader(settings: Settings, release: threading.Event) -> DataLoader:
@@ -281,28 +283,123 @@ def blocking_loader(settings: Settings, release: threading.Event) -> DataLoader:
 
 
 class FakeS3:
-    """boto3.client("s3", ...) の代わり。download_file の呼び出しを記録し、error があればそれを投げる。"""
+    """127.0.0.1 で動く S3 互換の最小 HTTP サーバー（パス形式、HEAD / Range 付き GET だけ）。
 
-    def __init__(self, *, source: Path | None = None, error: Exception | None = None) -> None:
+    install() で OagLoader.prepare_source を包み、本物の設定（httpfs・aws 拡張の LOAD、HTTP の設定、
+    credential_chain のシークレット）を実行した後で、同名のシークレットの接続先だけをこのサーバーに向ける。
+    DuckDB の httpfs が実際に HTTP で読みに来るので、実 S3 には接続せずに直接読み込みの経路を確認できる。
+
+    error: "403" / "404" はその HTTP ステータスを返す。"timeout" は応答を遅らせ、http_timeout を 1 秒にする。
+    """
+
+    # "timeout" のとき: DuckDB 側のタイムアウトを短くし、サーバーはそれより長く応答を遅らせる
+    _CLIENT_TIMEOUT_SECONDS = 1
+    _SERVER_DELAY_SECONDS = 3  # 必ず _CLIENT_TIMEOUT_SECONDS より長くする
+
+    def __init__(self, *, source: Path | None = None, error: str | None = None) -> None:
         self.source = source
         self.error = error
-        self.client_calls: list[tuple[str, dict[str, Any]]] = []
-        self.downloads: list[tuple[str, str]] = []
+        self.prepared_uris: list[str] = []
+        self.executed: list[str] = []  # 本物の prepare_source が実行した SQL
+        self.requests: list[tuple[str, str]] = []  # (メソッド, パス)
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
-    def client(self, service: str, **kwargs: Any) -> FakeS3:
-        self.client_calls.append((service, kwargs))
-        return self
+    @property
+    def endpoint(self) -> str:
+        host, port = self._server.server_address[:2]
+        return f"{host}:{port}"
 
-    def download_file(self, bucket: str, key: str, filename: str) -> None:
-        self.downloads.append((bucket, key))
-        if self.error is not None:
-            raise self.error
-        assert self.source is not None
-        shutil.copy(self.source, filename)
+    def _handler(self) -> type[BaseHTTPRequestHandler]:
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:  # テストの出力を汚さない
+                pass
+
+            def do_HEAD(self) -> None:
+                self._respond(with_body=False)
+
+            def do_GET(self) -> None:
+                self._respond(with_body=True)
+
+            def _respond(self, *, with_body: bool) -> None:
+                fake.requests.append((self.command, self.path))
+                if fake.error == "timeout":
+                    time.sleep(fake._SERVER_DELAY_SECONDS)
+                    return
+                if fake.error in ("403", "404"):
+                    self.send_response(int(fake.error))
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                assert fake.source is not None
+                data = fake.source.read_bytes()
+                status, body = 200, data
+                match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+                if match:
+                    start = int(match.group(1))
+                    end = int(match.group(2)) if match.group(2) else len(data) - 1
+                    status, body = 206, data[start : end + 1]
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("ETag", '"fake-etag"')
+                self.send_header("Last-Modified", "Thu, 05 Jan 2023 00:00:00 GMT")
+                if status == 206:
+                    self.send_header("Content-Range", f"bytes {start}-{start + len(body) - 1}/{len(data)}")
+                self.end_headers()
+                if with_body:
+                    self.wfile.write(body)
+
+        return Handler
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> FakeS3:
-        monkeypatch.setattr(oag_module.boto3, "client", self.client)
+        # credential_chain が環境変数の認証情報を見つけられるように、ダミーを入れておく
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", os.environ.get("AWS_ACCESS_KEY_ID", "AKIAFAKES3FAKES3FAKE"))
+        monkeypatch.setenv(
+            "AWS_SECRET_ACCESS_KEY", os.environ.get("AWS_SECRET_ACCESS_KEY", "fake-s3-secret-access-key")
+        )
+        real_prepare = OagLoader.prepare_source
+        fake = self
+
+        def prepare_source(loader: OagLoader, cur: duckdb.DuckDBPyConnection, uri: str) -> str:
+            recorder = _RecordingCursor(cur, fake.executed)
+            result = real_prepare(loader, recorder, uri)
+            fake.prepared_uris.append(uri)
+            if uri.startswith(oag_module.S3_SCHEME):
+                # テスト専用の SQL。本物と同じ名前で作り直して、接続先だけをこのサーバーに向ける
+                cur.execute(
+                    f"CREATE OR REPLACE SECRET {sql.S3_SECRET_NAME} (TYPE s3, KEY_ID 'fake', SECRET 'fake',"
+                    " REGION $region, ENDPOINT $endpoint, URL_STYLE 'path', USE_SSL false)",
+                    {"region": loader._aws_region, "endpoint": fake.endpoint},
+                )
+                if fake.error == "timeout":
+                    cur.execute(f"SET http_timeout = {fake._CLIENT_TIMEOUT_SECONDS}")
+                    cur.execute("SET http_retries = 0")
+            return result
+
+        monkeypatch.setattr(OagLoader, "prepare_source", prepare_source)
+        self._thread.start()
         return self
+
+    def close(self) -> None:
+        # shutdown() は serve_forever が動いていないと戻らないので、install() 済みのときだけ呼ぶ
+        if self._thread.is_alive():
+            self._server.shutdown()
+        self._server.server_close()
+
+
+class _RecordingCursor:
+    """execute された SQL を記録して、本物のカーソルに渡す。"""
+
+    def __init__(self, cur: duckdb.DuckDBPyConnection, executed: list[str]) -> None:
+        self._cur = cur
+        self._executed = executed
+
+    def execute(self, statement: str, *args: Any) -> duckdb.DuckDBPyConnection:
+        self._executed.append(statement)
+        return self._cur.execute(statement, *args)
 
 
 # ---------------------------------------------------------------------------

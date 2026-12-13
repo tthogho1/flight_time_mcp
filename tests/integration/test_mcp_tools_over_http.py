@@ -24,7 +24,6 @@ from tests.integration.helpers import (
     BASE_URL,
     MCP_HEADERS,
     UUID4,
-    FakeS3,
     mcp_env,
     port_is_listening,
     raw_tool,
@@ -933,17 +932,18 @@ async def test_it_mcp_032_並行呼び出し(tool_settings):
 
 
 async def test_it_mcp_033_リクエスト処理中に外部へアクセスしない(
-    monkeypatch, network_guard, ds_oag_path, ds_loc_dir
+    monkeypatch, network_guard, fake_s3, ds_oag_path, ds_loc_dir
 ):
-    fake = FakeS3(source=ds_oag_path).install(monkeypatch)
+    fake = fake_s3(source=ds_oag_path).install(monkeypatch)
     settings = settings_for("s3://test-bucket/oag/data.parquet", ds_loc_dir)
     async with mcp_env(settings) as env:
-        s3_calls = len(fake.downloads) + len(fake.client_calls)
+        s3_calls = len(fake.requests)
         attempts = len(network_guard.attempts)
 
         results = [await env.call(name, **arguments) for name, arguments in _CONCURRENT_CALLS]
 
-        assert len(fake.downloads) + len(fake.client_calls) == s3_calls
+        assert s3_calls > 0
+        assert len(fake.requests) == s3_calls
         assert len(network_guard.attempts) == attempts
     for result in results:
         assert result.is_error is False

@@ -1,10 +1,8 @@
 """Orchestrates data loading at startup (detailed design 1-1)."""
 
 import logging
-import tempfile
 import time
 from datetime import date
-from pathlib import Path
 
 import duckdb
 
@@ -33,12 +31,9 @@ class DataLoader:
         """Load the OAG data and location master and mark the store READY. Raises DataLoadError on failure."""
         started = time.perf_counter()
         try:
-            with (
-                tempfile.TemporaryDirectory(prefix="flight-time-mcp-") as workdir,
-                store.loading_cursor() as cur,
-            ):
-                path = self._oag.fetch(self._settings.oag_parquet_uri, Path(workdir))
-                build = self._oag.load_flights(cur, path)
+            with store.loading_cursor() as cur:
+                source = self._oag.prepare_source(cur, self._settings.oag_parquet_uri)
+                build = self._oag.load_flights(cur, source)
                 location_rows = self._master.load(cur, self._settings.locations_dir)
                 self._check_master(cur)
                 data_date = self._data_date(cur)

@@ -79,9 +79,9 @@ def test_ut_loader_002_完了ログ_data_loaded(main_settings, caplog):
 
 
 @pytest.mark.parametrize("case", ["success", "failure"])
-def test_ut_loader_003_一時ディレクトリは成功失敗にかかわらず削除される(
-    main_settings, tmp_path, monkeypatch, case
-):
+def test_ut_loader_003_一時ファイルを作らない(main_settings, tmp_path, monkeypatch, case):
+    # Python 側（tempfile）で一時ファイルを作らないことだけを確認する。
+    # DuckDB（C++）が内部で使う一時領域は tempfile を通らないので、このテストでは検出できない
     tmp_root = tmp_path / "tmp"
     tmp_root.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_root))
@@ -90,15 +90,10 @@ def test_ut_loader_003_一時ディレクトリは成功失敗にかかわらず
     else:
         oag = MagicMock(spec=OagLoader)
 
-        def fetch(uri, workdir):
-            (Path(workdir) / "oag.parquet").write_bytes(b"x")
-            raise DataLoadError("boom")
-
-        oag.fetch.side_effect = fetch
+        oag.prepare_source.side_effect = DataLoadError("boom")
         with pytest.raises(DataLoadError):
             _run(main_settings, oag=oag)
-    leftovers = [p for p in tmp_root.iterdir() if p.name.startswith("flight-time-mcp-")]
-    assert leftovers == []
+    assert list(tmp_root.iterdir()) == []
 
 
 def _insert_min_flight(cur) -> None:
@@ -115,9 +110,10 @@ def test_ut_loader_004_処理の順序と引数の受け渡し():
     oag = MagicMock(spec=OagLoader)
     master = MagicMock(spec=LocationMasterLoader)
 
-    def fetch(uri, workdir):
-        calls.append("oag.fetch")
-        return Path("/x/oag.parquet")
+    def prepare_source(cur, uri):
+        calls.append("oag.prepare_source")
+        seen["prepare_cur"] = cur
+        return "s3://b/k"
 
     def load_flights(cur, path):
         calls.append("oag.load_flights")
@@ -132,20 +128,19 @@ def test_ut_loader_004_処理の順序と引数の受け渡し():
         cur.execute(sql.DDL_AIRPORTS)
         return 17
 
-    oag.fetch.side_effect = fetch
+    oag.prepare_source.side_effect = prepare_source
     oag.load_flights.side_effect = load_flights
     master.load.side_effect = master_load
     settings = make_test_settings(oag_parquet_uri="s3://b/k", locations_dir=Path("/m"))
 
     _, stats = _run(settings, oag=oag, master=master)
 
-    assert calls == ["oag.fetch", "oag.load_flights", "master.load"]
-    fetch_args = oag.fetch.call_args.args
-    assert fetch_args[0] == "s3://b/k"
-    assert isinstance(fetch_args[1], Path)
+    assert calls == ["oag.prepare_source", "oag.load_flights", "master.load"]
+    assert oag.prepare_source.call_args.args[1] == "s3://b/k"
+    assert seen["prepare_cur"] is seen["flights_cur"]
     lf_args = oag.load_flights.call_args.args
     assert lf_args[0] is seen["flights_cur"]
-    assert lf_args[1] == Path("/x/oag.parquet")
+    assert lf_args[1] == "s3://b/k"
     ml_args = master.load.call_args.args
     assert ml_args[0] is seen["flights_cur"]
     assert seen["master_cur"] is seen["flights_cur"]
@@ -198,7 +193,7 @@ def test_ut_loader_008_除外後の便が0件(tmp_path, fx_master_dir, case):
 def test_ut_loader_009_os_のエラーは_dataloaderror_に変換される(main_settings):
     error = PermissionError("denied")
     oag = MagicMock(spec=OagLoader)
-    oag.fetch.side_effect = error
+    oag.prepare_source.side_effect = error
     with pytest.raises(DataLoadError, match="failed to load data") as exc_info:
         _run(main_settings, oag=oag)
     assert exc_info.value.__cause__ is error
@@ -207,7 +202,7 @@ def test_ut_loader_009_os_のエラーは_dataloaderror_に変換される(main_
 def test_ut_loader_010_dataloaderror_は二重に包まれない(main_settings):
     error = DataLoadError("boom")
     oag = MagicMock(spec=OagLoader)
-    oag.fetch.side_effect = error
+    oag.prepare_source.side_effect = error
     with pytest.raises(DataLoadError) as exc_info:
         _run(main_settings, oag=oag)
     assert exc_info.value is error
@@ -216,7 +211,7 @@ def test_ut_loader_010_dataloaderror_は二重に包まれない(main_settings):
 
 def test_ut_loader_011_想定外の例外はそのまま伝える(main_settings):
     oag = MagicMock(spec=OagLoader)
-    oag.fetch.return_value = Path("/x/oag.parquet")
+    oag.prepare_source.return_value = "/x/oag.parquet"
     oag.load_flights.side_effect = ValueError("bug")
     with pytest.raises(ValueError, match="bug") as exc_info:
         _run(main_settings, oag=oag)

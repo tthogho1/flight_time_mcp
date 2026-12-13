@@ -8,8 +8,8 @@ from unittest.mock import MagicMock
 
 import duckdb
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 
+from flight_time_mcp.data import sql
 from flight_time_mcp.data.oag import FlightsBuildStats, OagLoader
 from flight_time_mcp.data.oag_schema import EXPECTED_OAG_COLUMN_COUNT, OAG_COLUMNS
 from flight_time_mcp.data.store import DataStore
@@ -37,20 +37,13 @@ def loader() -> OagLoader:
 
 
 @pytest.fixture
-def boto_client(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, MagicMock]:
-    """boto3.client のモック。(boto3.client のモック, S3 クライアントのモック) を返す。"""
-    client = MagicMock(name="s3_client")
-    factory = MagicMock(name="boto3.client", return_value=client)
-    monkeypatch.setattr("flight_time_mcp.data.oag.boto3.client", factory)
-    return factory, client
+def mock_cur() -> MagicMock:
+    """DuckDB カーソルのモック。S3 の設定で実行された SQL を記録する（ネットワークには出ない）。"""
+    return MagicMock(name="cursor", spec=duckdb.DuckDBPyConnection)
 
 
-def _download_args(client: MagicMock) -> list[str]:
-    client.download_file.assert_called_once()
-    call = client.download_file.call_args
-    values = list(call.args)
-    values += [call.kwargs[k] for k in ("Bucket", "Key", "Filename") if k in call.kwargs]
-    return values
+def _executed(mock_cur: MagicMock) -> list[tuple]:
+    return [c.args for c in mock_cur.execute.call_args_list]
 
 
 def _flights(cur, columns: str = "*", where: str = "", order: str = "") -> list[tuple]:
@@ -75,7 +68,7 @@ def _count_flights(cur) -> int:
 
 def _load(loader, cur, tmp_path: Path, rows) -> FlightsBuildStats:
     path = write_oag_parquet(tmp_path / "oag.parquet", rows)
-    return loader.load_flights(cur, path)
+    return loader.load_flights(cur, str(path))
 
 
 def _rows_dropped_records(caplog) -> list[logging.LogRecord]:
@@ -83,24 +76,19 @@ def _rows_dropped_records(caplog) -> list[logging.LogRecord]:
 
 
 # --------------------------------------------------------------------------
-# 3-1. fetch
+# 3-1. prepare_source
 # --------------------------------------------------------------------------
 
 
-def test_ut_oag_001_ローカルパスはそのまま返す(loader, tmp_path, boto_client):
-    factory, _ = boto_client
-    factory.side_effect = AssertionError("boto3.client must not be called")
+def test_ut_oag_001_ローカルパスはそのまま返す(loader, tmp_path, mock_cur):
     path = write_oag_parquet(tmp_path / "a.parquet", [])
-    workdir = tmp_path / "work"
-    result = loader.fetch(str(path), workdir)
-    assert result == Path(str(path))
-    factory.assert_not_called()
-    assert not workdir.exists() or not any(workdir.iterdir())
+    result = loader.prepare_source(mock_cur, str(path))
+    assert result == str(path)
+    mock_cur.execute.assert_not_called()
 
 
 @pytest.mark.parametrize("case", ["a", "b", "c", "d"])
-def test_ut_oag_002_ローカルパスが存在しない(loader, tmp_path, boto_client, case):
-    factory, _ = boto_client
+def test_ut_oag_002_ローカルパスが存在しない(loader, tmp_path, mock_cur, case):
     uri = {
         "a": str(tmp_path / "none.parquet"),
         "b": str(tmp_path),
@@ -108,62 +96,64 @@ def test_ut_oag_002_ローカルパスが存在しない(loader, tmp_path, boto_
         "d": "http://example.com/a.parquet",
     }[case]
     with pytest.raises(DataLoadError) as exc_info:
-        loader.fetch(uri, tmp_path / "work")
+        loader.prepare_source(mock_cur, uri)
     message = str(exc_info.value)
     assert "OAG file not found" in message
     assert uri in message
-    factory.assert_not_called()
+    mock_cur.execute.assert_not_called()
 
 
-def test_ut_oag_003_s3_からのダウンロード成功(loader, tmp_path, boto_client):
-    factory, client = boto_client
-    workdir = tmp_path / "work"
-    result = loader.fetch(S3_URI, workdir)
-    factory.assert_called_once()
-    assert factory.call_args.args[0] == "s3"
-    assert factory.call_args.kwargs["region_name"] == "ap-northeast-1"
-    expected_args = ["wikivoyage-bucket", "pages/oag-export/data", str(workdir / "oag.parquet")]
-    assert _download_args(client) == expected_args
-    assert result == workdir / "oag.parquet"
+def test_ut_oag_003_s3_は_httpfs_で直接読む設定をして_uri_を返す(loader, mock_cur):
+    result = loader.prepare_source(mock_cur, S3_URI)
+    assert result == S3_URI
+    assert _executed(mock_cur) == [
+        (sql.DISABLE_EXTENSION_AUTOINSTALL,),
+        ("LOAD httpfs",),
+        ("LOAD aws",),
+        ("SET http_timeout = 10",),
+        ("SET http_retries = 2",),
+        (sql.CREATE_S3_SECRET, {"region": "ap-northeast-1"}),
+    ]
 
 
-def test_ut_oag_004_s3_クライアントのタイムアウトとリトライの設定(loader, tmp_path, boto_client):
-    factory, _ = boto_client
-    loader.fetch(S3_URI, tmp_path / "work")
-    config = factory.call_args.kwargs["config"]
-    assert config.connect_timeout == 5
-    assert config.read_timeout == 20
-    assert config.retries == {"mode": "standard", "max_attempts": 3}
+def test_ut_oag_004_s3_の認証は認証情報チェーンでリージョンはパラメーターで渡す():
+    assert "PROVIDER credential_chain" in sql.CREATE_S3_SECRET
+    assert f"SECRET {sql.S3_SECRET_NAME} " in sql.CREATE_S3_SECRET
+    assert "REGION $region" in sql.CREATE_S3_SECRET
+    assert sql.DISABLE_EXTENSION_AUTOINSTALL == "SET autoinstall_known_extensions = false"
 
 
 @pytest.mark.parametrize(
-    "error",
+    ("failing_sql", "expected"),
     [
-        ClientError({"Error": {"Code": "403", "Message": "Forbidden"}}, "download_file"),
-        ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "download_file"),
-        EndpointConnectionError(endpoint_url="https://s3.example.invalid"),
-        ReadTimeoutError(endpoint_url="https://s3.example.invalid"),
+        ("LOAD httpfs", "failed to load the DuckDB httpfs/aws extensions"),
+        ("LOAD aws", "failed to load the DuckDB httpfs/aws extensions"),
+        ("SET http_timeout = 10", "failed to configure S3 access"),
+        (sql.CREATE_S3_SECRET, "failed to configure S3 access"),
     ],
-    ids=["a-403", "b-404", "c-endpoint", "d-timeout"],
+    ids=["a-httpfs", "b-aws", "c-option", "d-secret"],
 )
-def test_ut_oag_005_s3_のダウンロード失敗(loader, tmp_path, boto_client, error):
-    _, client = boto_client
-    client.download_file.side_effect = error
+def test_ut_oag_005_s3_の設定に失敗(loader, mock_cur, failing_sql, expected):
+    error = duckdb.IOException("boom")
+
+    def execute(statement, *args):
+        if statement == failing_sql:
+            raise error
+
+    mock_cur.execute.side_effect = execute
     with pytest.raises(DataLoadError) as exc_info:
-        loader.fetch(S3_URI, tmp_path / "work")
-    assert "failed to download OAG data" in str(exc_info.value)
-    assert S3_URI in str(exc_info.value)
+        loader.prepare_source(mock_cur, S3_URI)
+    assert expected in str(exc_info.value)
     assert exc_info.value.__cause__ is error
 
 
 @pytest.mark.parametrize("uri", ["s3://", "s3://bucket", "s3://bucket/", "s3:///key"])
-def test_ut_oag_006_s3_の_uri_が不正(loader, tmp_path, boto_client, uri):
-    _, client = boto_client
+def test_ut_oag_006_s3_の_uri_が不正(loader, mock_cur, uri):
     with pytest.raises(DataLoadError) as exc_info:
-        loader.fetch(uri, tmp_path / "work")
+        loader.prepare_source(mock_cur, uri)
     assert "invalid S3 URI" in str(exc_info.value)
     assert uri in str(exc_info.value)
-    client.download_file.assert_not_called()
+    mock_cur.execute.assert_not_called()
 
 
 # --------------------------------------------------------------------------
@@ -172,13 +162,11 @@ def test_ut_oag_006_s3_の_uri_が不正(loader, tmp_path, boto_client, uri):
 
 
 def test_ut_oag_010_53列のparquetを読み込む(loader, cur, tmp_path):
-    loader.load_flights(
-        cur,
-        write_oag_parquet(
-            tmp_path / "a.parquet",
-            [{"CARRIER": "JL", "FLTNO": "0001", "DEPAPT": "HND", "ARRAPT": "LHR"}],
-        ),
+    path = write_oag_parquet(
+        tmp_path / "a.parquet",
+        [{"CARRIER": "JL", "FLTNO": "0001", "DEPAPT": "HND", "ARRAPT": "LHR"}],
     )
+    loader.load_flights(cur, str(path))
     assert _flights(cur, "carrier, origin_airport, destination_airport") == [("JL", "HND", "LHR")]
     assert len(OAG_COLUMNS) == 53
     assert EXPECTED_OAG_COLUMN_COUNT == 53
@@ -204,7 +192,7 @@ def test_ut_oag_011_列数が53でない(loader, cur, tmp_path, case, count):
         names, row = list(OAG_COLUMNS), values
     path = write_parquet_columns(tmp_path / "bad.parquet", names, [row])
     with pytest.raises(DataLoadError) as exc_info:
-        loader.load_flights(cur, path)
+        loader.load_flights(cur, str(path))
     message = str(exc_info.value)
     assert f"unexpected OAG column count: {count}" in message
     assert "expected 53" in message
@@ -216,7 +204,7 @@ def test_ut_oag_012_parquetとして読めないファイル(loader, cur, tmp_pa
     path = tmp_path / "broken.parquet"
     path.write_bytes(content)
     with pytest.raises(DataLoadError, match="failed to read OAG parquet schema") as exc_info:
-        loader.load_flights(cur, path)
+        loader.load_flights(cur, str(path))
     assert isinstance(exc_info.value.__cause__, duckdb.Error)
 
 
@@ -360,7 +348,7 @@ def test_ut_oag_033_不正な時刻等の行は落とす(loader, cur, tmp_path, 
 
 
 def test_ut_oag_034_境界値は落とされない(loader, cur, tmp_path, oag_main_path):
-    loader.load_flights(cur, oag_main_path)
+    loader.load_flights(cur, str(oag_main_path))
     cols = "departure_minute, arrival_minute, arrival_day_offset, duration_minutes"
     m08 = _flights(cur, cols, "flight_number = 'JL72' AND destination_airport = 'HNL'")
     m09 = _flights(cur, cols, "flight_number = 'JL0' AND destination_airport = 'HNL'")
@@ -406,7 +394,7 @@ def test_ut_oag_041_同じ便名で区間が違う行は主キーで区別され
 
 
 def test_ut_oag_042_ターミナルの空文字はnullにする(loader, cur, tmp_path, oag_main_path):
-    loader.load_flights(cur, oag_main_path)
+    loader.load_flights(cur, str(oag_main_path))
     cols = "origin_terminal, destination_terminal"
     assert _flights(cur, cols, "flight_number = 'JL43'") == [("3", "2")]
     assert _flights(cur, cols, "flight_number = 'NH211'") == [(None, "2")]
@@ -430,7 +418,7 @@ def test_ut_oag_043_経由地の抽出(loader, cur, tmp_path, intapt, expected):
 
 
 def test_ut_oag_043_main_の経由地(loader, cur, oag_main_path):
-    loader.load_flights(cur, oag_main_path)
+    loader.load_flights(cur, str(oag_main_path))
     assert _flights(cur, "via_airports", "flight_number = 'JL401'") == [(["ANC"],)]
     assert _flights(cur, "via_airports", "flight_number = 'JL403'") == [(["ANC", "SEA"],)]
 
@@ -452,13 +440,13 @@ def test_ut_oag_044_コードシェアの変換(loader, cur, tmp_path, dup, expe
 
 
 def test_ut_oag_044_main_のコードシェア(loader, cur, oag_main_path):
-    loader.load_flights(cur, oag_main_path)
+    loader.load_flights(cur, str(oag_main_path))
     assert _flights(cur, "codeshares", "flight_number = 'JL43'") == [(["BA7", "AA6003"],)]
     assert _flights(cur, "codeshares", "flight_number = 'NH211'") == [([],)]
 
 
 def test_ut_oag_045_その他の項目(loader, cur, oag_main_path):
-    loader.load_flights(cur, oag_main_path)
+    loader.load_flights(cur, str(oag_main_path))
     cols = "origin_city, destination_city, aircraft, distance_miles, stops, flight_date"
     assert _flights(cur, cols, "flight_number = 'JL43'") == [("TYO", "LON", "789", 5959, 0, date(2023, 1, 5))]
     m02 = _flights(cur, "aircraft, distance_miles", "flight_number = 'NH211'")
@@ -473,7 +461,7 @@ def test_ut_oag_045_その他の項目(loader, cur, oag_main_path):
 
 
 def test_ut_oag_050_読み込みの集計(loader, cur, oag_main_path):
-    stats = loader.load_flights(cur, oag_main_path)
+    stats = loader.load_flights(cur, str(oag_main_path))
     assert stats == FlightsBuildStats(raw_rows=32, filtered_rows=21, inserted_rows=15)
     assert stats.dropped_rows == 6
     assert _count_flights(cur) == 15
@@ -484,7 +472,7 @@ def test_ut_oag_050_読み込みの集計(loader, cur, oag_main_path):
 
 def test_ut_oag_051_落とした行があればwarningを出す(loader, cur, oag_main_path, caplog):
     caplog.set_level(logging.INFO)
-    loader.load_flights(cur, oag_main_path)
+    loader.load_flights(cur, str(oag_main_path))
     records = _rows_dropped_records(caplog)
     assert len(records) == 1
     assert records[0].levelno == logging.WARNING
@@ -504,7 +492,7 @@ def test_ut_oag_052_落とした行がなければ_rows_dropped_を出さない(
 
 
 def test_ut_oag_053_読み込み後の後始末(loader, cur, oag_main_path):
-    loader.load_flights(cur, oag_main_path)
+    loader.load_flights(cur, str(oag_main_path))
     with pytest.raises(duckdb.CatalogException):
         cur.execute("SELECT count(*) FROM oag_raw")
     index_sql = "SELECT index_name FROM duckdb_indexes() WHERE table_name = 'flights'"
@@ -531,7 +519,7 @@ def test_ut_oag_056_特殊文字は値として扱われる(loader, cur, tmp_pat
     path = write_oag_parquet(
         tmp_path / "data'; DROP TABLE x; --.parquet", [{"CARRIER": carrier, "FLTNO": "0001"}]
     )
-    loader.load_flights(cur, path)
+    loader.load_flights(cur, str(path))
     assert _flights(cur, "carrier") == [(carrier,)]
     assert _count_flights(cur) == 1
 
@@ -574,7 +562,7 @@ def _location_rows() -> list[dict[str, str | None]]:
 
 def test_ut_oag_060_地点マスタ用の抽出(loader, cur, tmp_path):
     path = write_oag_parquet(tmp_path / "loc.parquet", _location_rows())
-    codes = loader.extract_location_codes(cur, path)
+    codes = loader.extract_location_codes(cur, str(path))
     assert codes.airport_city_pairs == [
         {"airport_code": "HND", "city_code": "TYO", "country": "JP", "n": 4},
         {"airport_code": "LEJ", "city_code": "LEJ", "country": "DE", "n": 1},
@@ -589,7 +577,7 @@ def test_ut_oag_061_抽出後も生データを削除し列数チェックを共
     store_a = DataStore()
     with store_a.loading_cursor() as cur_a:
         path = write_oag_parquet(tmp_path / "loc.parquet", _location_rows())
-        loader.extract_location_codes(cur_a, path)
+        loader.extract_location_codes(cur_a, str(path))
         with pytest.raises(duckdb.CatalogException):
             cur_a.execute("SELECT count(*) FROM oag_raw")
 
@@ -598,4 +586,4 @@ def test_ut_oag_061_抽出後も生データを削除し列数チェックを共
         values = [OAG_BASE[c] for c in OAG_COLUMNS][:52]
         bad = write_parquet_columns(tmp_path / "bad.parquet", [f"_COL_{i}" for i in range(52)], [values])
         with pytest.raises(DataLoadError, match="expected 53"):
-            loader.extract_location_codes(cur_b, bad)
+            loader.extract_location_codes(cur_b, str(bad))

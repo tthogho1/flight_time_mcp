@@ -1,8 +1,9 @@
 """結合テストの共通フィクスチャ（データセット・ネットワーク遮断・ログ取得）。"""
 
 import socket
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -12,7 +13,7 @@ from tests.fixtures.make_integration_fixtures import (
     write_ds_oag,
     write_ds_oag_52cols,
 )
-from tests.integration.helpers import LogCapture
+from tests.integration.helpers import FakeS3, LogCapture
 
 _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
@@ -90,3 +91,18 @@ def ds_loc_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def ds_loc_no_hkg_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """HKG を除いた地点マスタ（master_mismatch 用）。"""
     return write_ds_loc_no_hkg(tmp_path_factory.mktemp("ds_loc_no_hkg") / "locations_no_hkg")
+
+
+@pytest.fixture
+def fake_s3() -> Iterator[Callable[..., FakeS3]]:
+    """S3 互換の最小 HTTP サーバー（helpers.FakeS3）を作る。テストの終わりに止める。"""
+    created: list[FakeS3] = []
+
+    def factory(**kwargs: Any) -> FakeS3:
+        fake = FakeS3(**kwargs)
+        created.append(fake)
+        return fake
+
+    yield factory
+    for fake in created:
+        fake.close()

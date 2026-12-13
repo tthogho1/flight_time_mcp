@@ -3,7 +3,8 @@
 | 項目 | 内容 |
 |---|---|
 | 作成日 | 2026-12-02 |
-| 入力資料 | `docs/specs/detailed-design.md` 0.3（1-1 起動とデータ読み込み、2-1 クラス図、2-5 `DataStore.cursor()`、3-2 エラー処理、3-4 禁止事項 4・5、4-1 DDL、4-3 読み込み後の処理、5-2 データ状態・ログイベント） |
+| 更新日 | 2026-12-13（OAG の S3 取得を DuckDB httpfs による直接読み込みに変更したことに伴い、UT-LOADER-003・004・009・010・011 を `fetch` から `prepare_source` に合わせて変更） |
+| 入力資料 | `docs/specs/detailed-design.md` 0.3（1-1 起動とデータ読み込み、2-1 クラス図、2-5 `DataStore.cursor()`、3-2 エラー処理、3-4 禁止事項 4・5、4-1 DDL、4-2 OAG 生データからの変換、4-3 読み込み後の処理、5-2 データ状態・ログイベント、6-2 Amazon S3） |
 | 対象 | `data/store.py`（`DataStore`、`StoreState`、`StoreSnapshot`、`LoadStats`、`fetch_dicts`、`fetch_scalar`）、`errors.py`、`data/loader.py`（`DataLoader`）、`data/master.py`（`LocationMasterLoader`） |
 | 実行手段 | すべて pytest（`tests/unit/test_store.py`、`test_loader.py`、`test_master.py`） |
 
@@ -11,7 +12,7 @@
 
 - DuckDB は**実物（インメモリ）**を使う。状態遷移・カーソルの払い出し・SQL の制約は DuckDB の挙動そのものが仕様の一部のため。
 - `DataLoader` の「成功／失敗」は、FX-OAG-MAIN（`oag-loader.md` 参照）と FX-MASTER（`location-resolver.md` 参照）のローカルファイルで実行する。外部ネットワーク（S3）には接続しない（`OAG_PARQUET_URI` にローカルパスを指定、設計 7-1）。
-- `DataLoader` の「処理順序・引数の受け渡し」は、`OagLoader` と `LocationMasterLoader` をモック（コンストラクタ注入）に差し替えて確認する（設計 2-1 の依存関係）。
+- `DataLoader` の「処理順序・引数の受け渡し」は、`OagLoader` と `LocationMasterLoader` をモック（コンストラクタ注入）に差し替えて確認する（設計 2-1 の依存関係）。OAG の読み込み元の準備は `OagLoader.prepare_source(cur, uri)`、変換は `OagLoader.load_flights(cur, source)`（`source` は `prepare_source` の戻り値）の順に呼ばれる。
 - `DataLoader.run` は失敗時に例外を送出するだけで、`FAILED` への遷移は呼び出し元（lifespan）の責務（設計 1-1）。ここでは「`READY` にならないこと」までを確認し、`FAILED` への遷移・SIGTERM は結合テストで確認する。
 - ログは `caplog` で、`event`・レベル・件数を確認する。
 - 時間計測（`elapsed_ms`）は値そのものを固定せず、型と非負だけを確認する（冪等性）。
@@ -523,7 +524,7 @@ FX-OAG-MAIN と FX-MASTER から、`READY` になり、集計値が正しく返�
 - `data_date == "2023-01-05"`、`raw_rows == 32`、`flight_rows == 15`、`location_rows == 17`
 - `elapsed_ms` が 0 以上の整数で、戻り値の `LoadStats.elapsed_ms` と一致すること
 
-## UT-LOADER-003 一時ディレクトリは成功・失敗にかかわらず削除される
+## UT-LOADER-003 一時ファイルを作らない
 
 - **ID**: UT-LOADER-003
 - **観点**: 例外ハンドリング
@@ -532,20 +533,23 @@ FX-OAG-MAIN と FX-MASTER から、`READY` になり、集計値が正しく返�
 
 ### 概要
 
-S3 から落としたファイルの置き場（一時ディレクトリ）が、処理後に残らないことを確認する（設計 4-2「一時ファイルも消す」）。
+S3 のデータを DuckDB（httpfs）が直接読む構成に変わり、ファイルのダウンロード用の一時ディレクトリは不要になった（設計 4-2、6-2）。成功時・失敗時のどちらでも、`DataLoader` が Python 側で一時ファイル・一時ディレクトリを作らないことを確認する。
+
+確認範囲は **Python の `tempfile` を通る一時ファイルだけ**である。DuckDB（C++）が内部で使う一時領域（メモリ溢れ時のスピルファイル等）は `tempfile` を通らないため、このケースでは検出できず対象外とする。
 
 ### 前提条件
 
 - `tempfile.tempdir` を `tmp_path / "tmp"`（空のディレクトリ）に設定する（`monkeypatch`）
-- (a) 成功する設定、(b) `OagLoader.fetch` がモックで `workdir` にファイルを作ってから `DataLoadError` を送出する設定
+- (a) 成功する設定（`main_settings`：FX-OAG-MAIN と FX-MASTER）、(b) `OagLoader.prepare_source` が `DataLoadError("boom")` を送出するモック（`MagicMock(spec=OagLoader)`）を注入した設定
 
 ### 入力
 
-- `DataLoader(settings, oag=モック).run(store)`
+- (a) `DataLoader(settings).run(store)`
+- (b) `DataLoader(settings, oag=モック).run(store)`
 
 ### 期待結果
 
-- (a)(b) 実行後、`tmp_path / "tmp"` の中に `flight-time-mcp-` で始まるディレクトリが残っていないこと
+- (a)(b) 実行後、`tmp_path / "tmp"` の中に何も作られていないこと（空のまま）
 - (b) `DataLoadError` が呼び出し元に伝わること
 
 ## UT-LOADER-004 処理の順序と引数の受け渡し（モック）
@@ -557,13 +561,14 @@ S3 から落としたファイルの置き場（一時ディレクトリ）が�
 
 ### 概要
 
-`DataLoader` が、取得 → 変換 → 地点マスタ読み込みの順に呼び、設定値を正しく渡すことを確認する（設計 1-1 のシーケンス）。
+`DataLoader` が、読み込み元の準備（`prepare_source`）→ 変換（`load_flights`）→ 地点マスタ読み込み（`master.load`）の順に呼び、設定値と前段の戻り値を正しく渡すことを確認する（設計 1-1 のシーケンス）。
 
 ### 前提条件
 
-- `OagLoader` モック: `fetch` が `Path("/x/oag.parquet")` を返し、`load_flights` が `FlightsBuildStats(32, 21, 15)` を返す
+- `OagLoader` モック（`MagicMock(spec=OagLoader)`）: `prepare_source` が `"s3://b/k"` を返し、`load_flights` が `FlightsBuildStats(32, 21, 15)` を返す
 - `LocationMasterLoader` モック: `load` が `17` を返す
-- 実 DB に最小の `flights`（1 行、`flight_date=2023-01-05`）、`airports`、`cities` を用意しておく手段として、`load_*` の副作用で作らせるか、`DataLoader._data_date` / `_check_master` を実 DB 上で動かせるよう `loading_cursor` で作成したテーブルを使う
+- 実 DB に最小の `flights`（1 行、`flight_date=2023-01-05`）、`airports`、`cities` を用意する手段として、各モックの副作用（`side_effect`）で `loading_cursor` のカーソルにテーブルを作らせる（`load_flights` で `flights`、`master.load` で `cities` / `airports`）。これにより `DataLoader._data_date` / `_check_master` を実 DB 上で動かす
+- 各モックの副作用で、受け取ったカーソルを記録する
 - `settings.oag_parquet_uri = "s3://b/k"`、`settings.locations_dir = Path("/m")`
 
 ### 入力
@@ -572,8 +577,11 @@ S3 から落としたファイルの置き場（一時ディレクトリ）が�
 
 ### 期待結果
 
-- 呼び出し順が `oag.fetch` → `oag.load_flights` → `master.load` であること
-- `fetch` が `("s3://b/k", <Path>)`、`load_flights` が `(<カーソル>, Path("/x/oag.parquet"))`、`master.load` が `(<同じカーソル>, Path("/m"))` で呼ばれること
+- 呼び出し順が `oag.prepare_source` → `oag.load_flights` → `master.load` であること
+- `prepare_source` の第 2 引数が `"s3://b/k"`（`settings.oag_parquet_uri`）であること
+- `prepare_source` と `load_flights` に**同じカーソル**が渡されること
+- `load_flights` の第 2 引数が `prepare_source` の戻り値 `"s3://b/k"`（文字列）であること
+- `master.load` が（同じカーソル、`Path("/m")`）で呼ばれること
 - 戻り値が `flight_rows == 15`（`FlightsBuildStats.inserted_rows`）、`location_rows == 17`（`master.load` の戻り値）であること
 
 ## UT-LOADER-005 OAG ファイルがない
@@ -684,7 +692,7 @@ DuckDB の制約違反（主キーの重複）が、`DataLoadError` に変換さ
 
 ### 前提条件
 
-- `OagLoader.fetch` が `PermissionError("denied")` を送出するモック
+- `OagLoader.prepare_source` が `PermissionError("denied")` を送出するモック
 
 ### 入力
 
@@ -707,7 +715,7 @@ DuckDB の制約違反（主キーの重複）が、`DataLoadError` に変換さ
 
 ### 前提条件
 
-- `OagLoader.fetch` が `DataLoadError("boom")` のインスタンス `e` を送出するモック
+- `OagLoader.prepare_source` が `DataLoadError("boom")` のインスタンス `e` を送出するモック
 
 ### 入力
 
@@ -730,7 +738,7 @@ DuckDB の制約違反（主キーの重複）が、`DataLoadError` に変換さ
 
 ### 前提条件
 
-- `OagLoader.load_flights` が `ValueError("bug")` を送出するモック
+- `OagLoader.prepare_source` が `"/x/oag.parquet"` を返し、`OagLoader.load_flights` が `ValueError("bug")` を送出するモック
 
 ### 入力
 
@@ -1134,5 +1142,6 @@ CSV の引用符・カンマ・改行・日本語・記号を含む値が、そ�
 |---|---|
 | `FAILED` への遷移・SIGTERM・`/health` の応答 | lifespan（`app.py`）の責務。結合テスト（`create_app` 全体）で確認する |
 | 本物の地点マスタ（`data/locations/*.csv`）の内容の妥当性 | B-01 の出力確認（総合テスト・手動確認）に委ねる |
-| S3 経由の取得 | `oag-loader.md`（UT-OAG-003〜006）。実接続は総合テスト（`-m aws`） |
+| S3 経由の取得（httpfs / aws 拡張の設定） | `oag-loader.md`（UT-OAG-003〜006）。実接続は総合テスト（`-m aws`） |
+| DuckDB 内部の一時領域（スピルファイル等）が作られないこと | `tempfile` を通らず Python からは観測できないため、UT-LOADER-003 の対象外。必要なら性能・運用の確認（総合）で扱う |
 | `DataLoader` を別スレッドで動かす（`anyio.to_thread` / キャンセル） | `app.py` の lifespan の責務。結合テストで確認する |

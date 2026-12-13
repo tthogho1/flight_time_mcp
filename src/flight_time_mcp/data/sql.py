@@ -79,6 +79,28 @@ INDEXES_FLIGHTS = (
 )
 
 # ---------------------------------------------------------------------------
+# Reading OAG directly from S3 with the httpfs extension (6-2)
+# ---------------------------------------------------------------------------
+
+# Extensions are installed into the image at build time; never download them at run time
+DISABLE_EXTENSION_AUTOINSTALL = "SET autoinstall_known_extensions = false"
+LOAD_S3_EXTENSIONS = ("LOAD httpfs", "LOAD aws")
+# Credentials come from the AWS default chain (ECS task role, AWS_PROFILE, environment variables)
+S3_SECRET_NAME = "oag_s3"  # noqa: S105 name of a DuckDB secret object, not a credential
+CREATE_S3_SECRET = (
+    f"CREATE OR REPLACE SECRET {S3_SECRET_NAME} (TYPE s3, PROVIDER credential_chain, REGION $region)"
+)
+# Keep startup from hanging if S3 doesn't respond (requirement 5-2-2: start within 60 seconds).
+# http_retries counts retries after the first attempt, so one request that never answers gives up after
+# (1 + 2) x 10 = 30 seconds (plus a short backoff) and the load fails with DataLoadError
+S3_HTTP_TIMEOUT_SECONDS = 10
+S3_HTTP_RETRIES = 2
+SET_S3_HTTP_OPTIONS = (
+    f"SET http_timeout = {S3_HTTP_TIMEOUT_SECONDS}",
+    f"SET http_retries = {S3_HTTP_RETRIES}",
+)
+
+# ---------------------------------------------------------------------------
 # Loading OAG (4-2)
 # ---------------------------------------------------------------------------
 

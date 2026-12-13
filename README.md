@@ -22,6 +22,9 @@ Requirements: [uv](https://docs.astral.sh/uv/), Python 3.14, and AWS credentials
 
 ```bash
 uv sync
+# DuckDB reads the OAG Parquet directly from S3 with its httpfs and aws extensions.
+# Install them once; the server never downloads extensions at run time
+uv run python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL aws')"
 export MCP_API_KEY="$(openssl rand -hex 32)"   # at least 32 characters
 uv run python -m flight_time_mcp
 ```
@@ -38,8 +41,8 @@ curl -s localhost:8000/health
 | Variable | Default | Description |
 |---|---|---|
 | `MCP_API_KEY` | (required) | API key for Bearer authentication (at least 32 characters) |
-| `OAG_PARQUET_URI` | `s3://wikivoyage-bucket/pages/oag-export/data` | Location of the OAG data (`s3://` or a local path) |
-| `AWS_REGION` | `ap-northeast-1` | |
+| `OAG_PARQUET_URI` | `s3://wikivoyage-bucket/pages/oag-export/data` | Location of the OAG data (`s3://`, read directly by DuckDB httpfs, or a local path) |
+| `AWS_REGION` | `ap-northeast-1` | Region for the S3 credentials (must look like `ap-northeast-1`) |
 | `LOCATIONS_DIR` | `data/locations` | Directory with the location master CSVs |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | |
 | `LOG_LEVEL` | `INFO` | |

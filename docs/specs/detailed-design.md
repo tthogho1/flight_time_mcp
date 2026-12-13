@@ -41,8 +41,9 @@ sequenceDiagram
   App->>App: session_manager.run() を開始
   App->>Loader: asyncio.to_thread(loader.run)
   Note over App: ここから HTTP を受け付ける<br/>store.state = LOADING → /health は 503
-  Loader->>S3: GetObject（boto3、タスクロールの認証情報）
-  S3-->>Loader: Parquet ファイル → 一時ファイルに保存
+  Loader->>Store: httpfs・aws 拡張を LOAD、HTTP のタイムアウトを設定、<br/>CREATE SECRET（credential_chain = タスクロールの認証情報）
+  Loader->>S3: DuckDB の httpfs が Parquet を直接読む（HEAD・Range GET。ダウンロードしない）
+  S3-->>Store: Parquet のメタデータ・列データ
   Loader->>Store: OAG 生データを読み込み、列数（53）を確認
   Loader->>Store: CREATE TABLE flights ...（除外条件・型変換、4-2）
   Loader->>Store: 地点マスタ CSV を読み込み（airports / cities / location_aliases）
@@ -345,10 +346,10 @@ classDiagram
     +run(store: DataStore) LoadStats
   }
   class OagLoader {
-    +fetch(uri: str, workdir: Path) Path
-    +load_flights(cur, path: Path) FlightsBuildStats
-    +extract_location_codes(cur, path: Path) OagLocationCodes
-    -_load_raw(cur, path: Path) void
+    +prepare_source(cur, uri: str) str
+    +load_flights(cur, source: str) FlightsBuildStats
+    +extract_location_codes(cur, source: str) OagLocationCodes
+    -_load_raw(cur, source: str) void
     -_build_flights(cur) FlightsBuildStats
   }
   class LocationMasterLoader {
@@ -534,7 +535,7 @@ classDiagram
 | `make_health_endpoint()` | `health.py` | `/health` のハンドラーを作る（`DataStore.snapshot()` を読む） | `DataStore` |
 | `DataStore`, `StoreState`, `StoreSnapshot` | `data/store.py` | DuckDB 接続の保持、状態管理（状態・日付・件数を `StoreSnapshot` として 1 回の代入で入れ替える）、カーソルの払い出し | duckdb |
 | `DataLoader`, `LoadStats` | `data/loader.py` | 起動時の読み込みの全体制御 | `OagLoader`, `LocationMasterLoader` |
-| `OagLoader` | `data/oag.py` | S3 からの取得（タイムアウト付き）。`load_flights`（起動時: 読み込み → 変換 → 生データ削除 → 索引）と `extract_location_codes`（B-01 用）に処理順を閉じ込める | boto3, `sql.py` |
+| `OagLoader` | `data/oag.py` | `prepare_source` で読み込み元を準備する（`s3://` なら httpfs・aws 拡張の LOAD、タイムアウト設定、S3 シークレットの作成。ローカルパスなら存在確認）。`load_flights`（起動時: 読み込み → 変換 → 生データ削除 → 索引）と `extract_location_codes`（B-01 用）に処理順を閉じ込める | duckdb（httpfs・aws 拡張）, `sql.py` |
 | `OAG_COLUMNS` | `data/oag_schema.py` | OAG の 53 列の名前（`read_s3_parquet.py` から移す） | — |
 | `LocationMasterLoader` | `data/master.py` | 地点マスタ CSV の読み込み | `sql.py` |
 | SQL 定数 | `data/sql.py` | DDL と検索 SQL（4 章）。SQL はここだけに書く | — |
@@ -953,7 +954,7 @@ CREATE TABLE flights (
 
 ### 4-2. OAG 生データからの変換
 
-`OagLoader.load_raw` は、ダウンロードした Parquet を `oag_raw` テーブルとして読み込む。カラム名は `OAG_COLUMNS` を割り当てる。
+`OagLoader._load_raw` は、`prepare_source` が返した読み込み元（`s3://` の URI、またはローカルパス）の Parquet を `oag_raw` テーブルとして読み込む。S3 の場合は DuckDB の httpfs 拡張が直接読む（6-2）。カラム名は `OAG_COLUMNS` を割り当てる。
 
 ```sql
 -- SQL-L01（列名の割り当て。SELECT 句は OAG_COLUMNS から生成する。列名は定数なので埋め込んでよい）
@@ -1007,7 +1008,7 @@ ORDER BY DEPAPT, ARRAPT, dep_m;
 - 時刻・所要時間・日のずれが不正な行は `WHERE` で落とす。落とした件数（除外条件に合う行数 − 挿入件数）が 1 件以上なら WARNING `rows_dropped`
 - 2023-01-05 のデータでは、除外条件適用後 46,444 行になる（基本設計 6-3）。読み込み後の件数をテストで確認する（7 章）
 - `ORDER BY` で物理的に並べておくと、DuckDB の zonemap により空港での絞り込みが速くなる
-- 読み込み後に `DROP TABLE oag_raw` し、一時ファイルも消す
+- 読み込み後に `DROP TABLE oag_raw` する（S3 から直接読むので、一時ファイルは作らない）
 
 ### 4-3. 読み込み後の処理
 
@@ -1184,7 +1185,7 @@ DuckDB の ART 索引は等価条件の絞り込みに使われる。データ�
 | --- | --- | --- | --- | --- |
 | `MCP_API_KEY` | Bearer 認証の API キー（32 文字以上） | — | ○ | Secrets Manager（ECS タスク定義の `secrets`） |
 | `OAG_PARQUET_URI` | OAG データの場所。`s3://` またはローカルパス（テスト用） | `s3://wikivoyage-bucket/pages/oag-export/data` | | タスク定義 |
-| `AWS_REGION` | AWS リージョン | `ap-northeast-1` | | タスク定義 |
+| `AWS_REGION` | AWS リージョン（S3 シークレットのリージョン。`ap-northeast-1` のような形式でなければ設定エラー） | `ap-northeast-1` | | タスク定義 |
 | `LOCATIONS_DIR` | 地点マスタ CSV のディレクトリ | `data/locations`（作業ディレクトリからの相対パス） | | コード（Docker イメージでは `ENV LOCATIONS_DIR=/app/data/locations`） |
 | `HOST` | 待ち受けアドレス | `0.0.0.0` | | — |
 | `PORT` | 待ち受けポート | `8000` | | — |
@@ -1204,7 +1205,8 @@ DuckDB の ART 索引は等価条件の絞り込みに使われる。データ�
 | 部分一致の最小文字数 | 2 | `services/locations.py` |
 | 遅いとみなす処理時間 | F-01〜F-03: 1,000 ms、O-01: 3,000 ms | `server.py`（`SLOW_THRESHOLD_MS`） |
 | ツール名 | `SEARCH_FLIGHTS` / `GET_FLIGHT_TIME` / `SEARCH_LOCATIONS` / `FIND_CONNECTIONS` | `server.py`（デコレーター・`ToolRuntime.call`・`DESCRIPTIONS` で共通に使う） |
-| S3 ダウンロードのタイムアウト | 接続 5 秒、読み取り 20 秒、最大 3 回試行（`standard` リトライ） | `data/oag.py`（`_S3_CONFIG`） |
+| S3 読み込みのタイムアウト | `http_timeout` 10 秒、`http_retries` 2 回（初回＋再試行 2 回。応答がなければ約 30 秒で失敗） | `data/sql.py`（`S3_HTTP_TIMEOUT_SECONDS`・`S3_HTTP_RETRIES`） |
+| S3 シークレット名 | `oag_s3` | `data/sql.py`（`S3_SECRET_NAME`） |
 | 環境変数の既定値 | `DEFAULT_OAG_PARQUET_URI`、`DEFAULT_AWS_REGION`、`DEFAULT_LOG_LEVEL` | `config.py`（`Settings` と B-01 で共通） |
 
 ### 5-2. コード一覧
@@ -1328,12 +1330,13 @@ DuckDB の ART 索引は等価条件の絞り込みに使われる。データ�
 | 項目 | 内容 |
 |---|---|
 | 接続先 | `s3://wikivoyage-bucket/pages/oag-export/data`（`OAG_PARQUET_URI`） |
-| 操作 | `GetObject` 1 回（起動時）。boto3 の `download_file` で一時ディレクトリに保存してから DuckDB で読む |
+| 操作 | 起動時のみ。DuckDB の `httpfs` 拡張が `read_parquet('s3://...')` で直接読む（`HeadObject` 相当の HEAD と、Range 付きの `GetObject`）。ファイルにはダウンロードしない。IAM は `s3:GetObject` だけで足りる |
 | プロトコル・形式 | HTTPS（VPC ゲートウェイエンドポイント経由）、Parquet |
-| 認証 | ECS タスクロール（boto3 の既定の認証情報チェーン）。ローカルでは `AWS_PROFILE` など |
-| エラー | 接続エラー・5xx は boto3 の標準リトライ（`standard` モード、最大 3 回）。接続タイムアウト 5 秒、読み取りタイムアウト 20 秒（S3 が応答しないまま起動が止まらないようにする）。それでも失敗、または 403 / 404 は `DataLoadError` → プロセス終了 → ECS が再起動 |
+| 認証 | `CREATE SECRET (TYPE s3, PROVIDER credential_chain, REGION $region)`（`aws` 拡張）。ECS ではタスクロール、ローカルでは `AWS_PROFILE` や環境変数。リージョンは `AWS_REGION`（形式を `Settings` で検証し、SQL にはパラメータで渡す） |
+| 拡張の入手 | `httpfs`・`aws` 拡張はイメージのビルド時にインストールする（8-4）。実行時は `SET autoinstall_known_extensions = false` にして `LOAD` だけ行い、ネットワークから拡張を取得しない。読み込めなければ `DataLoadError` |
+| エラー | `http_timeout` 10 秒、`http_retries` 2 回（初回＋再試行 2 回）。S3 が応答しなくても 1 リクエストあたり約 30 秒で失敗し、起動 60 秒以内の要件（5-2-2）の範囲で止まる。403 / 404 / タイムアウトなどは `DataLoadError` → プロセス終了 → ECS が再起動 |
 
-DuckDB の `httpfs` 拡張で直接読まない理由: 実行時に拡張のダウンロードが要らず、認証もタスクロールでそのまま動くため。
+boto3 でダウンロードせず httpfs で直接読む理由: 基本設計（技術スタック・6-5）どおり DuckDB だけで S3 を読め、一時ファイルと boto3 への依存が要らない。旧方式で懸念した「実行時の拡張ダウンロード」はビルド時のインストールで、「タスクロールの認証」は `credential_chain` で解消する。
 
 ### 6-3. AWS Secrets Manager（API キー）
 
@@ -1510,6 +1513,8 @@ COPY data/locations/ ./data/locations/
 RUN uv sync --frozen --no-dev
 RUN useradd --create-home --uid 10001 app
 USER app
+# OAG を S3 から直接読むための DuckDB 拡張（6-2）。実行ユーザーのホーム（~/.duckdb/extensions）に入れる
+RUN /app/.venv/bin/python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL aws')"
 ENV PATH="/app/.venv/bin:$PATH" LOCATIONS_DIR=/app/data/locations PYTHONUNBUFFERED=1
 EXPOSE 8000
 CMD ["python", "-m", "flight_time_mcp"]
@@ -1531,7 +1536,7 @@ CMD ["python", "-m", "flight_time_mcp"]
 
 | 項目 | 内容 | 理由 |
 |---|---|---|
-| OAG の取得方法 | DuckDB の `httpfs` ではなく boto3 でダウンロードしてから読む | 実行時に拡張のダウンロードが不要、タスクロールの認証がそのまま使える |
+| OAG の取得方法 | DuckDB の `httpfs` 拡張で S3 から直接読む（6-2）。拡張はイメージのビルド時に入れ、認証は `credential_chain`。boto3 は使わない（2026-12-13 変更、`changes/20261213-duckdb-httpfs-s3/`） | 基本設計どおり DuckDB だけで S3 を読める。一時ファイルと boto3 が不要。当初 boto3 にした理由（実行時の拡張ダウンロード、タスクロールの認証）は、ビルド時のインストールと `credential_chain` で解消した |
 | ログのイベント | `http_request`、`rows_dropped`、`master_mismatch`、`config_error` を追加 | 運用時の確認のため |
 | メッセージ | `note` の文言を MSG-N001〜N005 として定義 | 基本設計では例のみだったため |
 | `flight_suffix` | 主キーのため NULL ではなく空文字で持つ | DuckDB の主キー制約 |
@@ -1554,6 +1559,6 @@ CMD ["python", "-m", "flight_time_mcp"]
 | `GET /mcp` | アプリ側で 405 を返す（2-5） | MCP SDK 2.3 は GET でストリームを開いたままにし、設計（405）と食い違っていた |
 | WebSocket | 認証ミドルウェアで WebSocket スコープを拒否する | 将来ルートを足しても認証なしで通らないようにする（コードレビュー・セキュリティ） |
 | 起動時のログ設定 | `Settings` を読む前は既定の `INFO` で設定し、環境変数 `LOG_LEVEL` は読まない | 不正な `LOG_LEVEL` でスタックトレースのまま落ちるのを防ぐ（コードレビュー・正確性） |
-| S3 のタイムアウト・読み込みスレッド | タイムアウトを付け、シャットダウン時は読み込みスレッドを待たない（`abandon_on_cancel=True`） | 起動 60 秒以内の要件、シャットダウンの妨げ（コードレビュー・パフォーマンス） |
+| S3 のタイムアウト・読み込みスレッド | タイムアウトを付け（httpfs への変更後は `http_timeout` 10 秒・`http_retries` 2 回。コードレビュー・パフォーマンス）、シャットダウン時は読み込みスレッドを待たない（`abandon_on_cancel=True`） | 起動 60 秒以内の要件、シャットダウンの妨げ（コードレビュー・パフォーマンス） |
 | 構造の整理 | `services/resolution.py`（`resolve_route`）、`LocationResolver.search_locations`、`ResultBase.result_count()`、`StoreSnapshot`、`OagLoader.load_flights` / `extract_location_codes`、ツール名の定数 | 重複と暗黙の前提をなくす（コードレビュー・保守性） |
 | 認証失敗のレート制限 | アプリでは対応せず、CloudFront の AWS WAF（レートベースのルール）で対応する。次の機能（Terraform）のタスク（基本設計 BD-Q04） | アプリで持つより、入口でまとめて止めるほうが効果的（コードレビュー・セキュリティ） |

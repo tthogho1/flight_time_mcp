@@ -49,6 +49,6 @@ def configure_logging(level: str = "INFO") -> None:
     root = logging.getLogger()
     root.handlers[:] = [handler]
     root.setLevel(level)
-    # Limit library logs to WARNING and above (the MCP SDK and boto3 are very noisy at INFO)
-    for name in ("mcp", "botocore", "boto3", "s3transfer", "urllib3", "uvicorn", "httpx"):
+    # Limit library logs to WARNING and above (the MCP SDK is very noisy at INFO)
+    for name in ("mcp", "urllib3", "uvicorn", "httpx"):
         logging.getLogger(name).setLevel(logging.WARNING)

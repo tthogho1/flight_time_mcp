@@ -17,6 +17,10 @@ RUN uv sync --frozen --no-dev
 RUN useradd --create-home --uid 10001 app
 USER app
 
+# DuckDB extensions for reading the OAG Parquet directly from S3 (detailed design 6-2).
+# Installed at build time into the app user's home (~/.duckdb/extensions); the server never downloads them
+RUN /app/.venv/bin/python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL aws')"
+
 ENV PATH="/app/.venv/bin:$PATH" \
     LOCATIONS_DIR=/app/data/locations \
     PYTHONUNBUFFERED=1

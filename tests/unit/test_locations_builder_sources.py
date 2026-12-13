@@ -307,7 +307,7 @@ def test_ut_orc_001_空港コード都市国出発便数の抽出(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["a", "b"])
-def test_ut_orc_002_取得の失敗と一時ファイル(tmp_path, monkeypatch, case):
+def test_ut_orc_002_取得の失敗と一時ディレクトリ(tmp_path, monkeypatch, case):
     tmp_root = tmp_path / "tmp"
     tmp_root.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_root))
