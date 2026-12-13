@@ -2,11 +2,13 @@
 
 import re
 import tempfile
+from unittest.mock import MagicMock
 from urllib.parse import parse_qs
 
 import httpx
 import pytest
 from locations_builder import http as http_module
+from locations_builder import oag_codes as oag_codes_module
 from locations_builder import ourairports as ourairports_module
 from locations_builder import wikidata as wikidata_module
 from locations_builder.oag_codes import OagAirport, extract_oag_codes
@@ -318,3 +320,20 @@ def test_ut_orc_002_取得の失敗と一時ディレクトリ(tmp_path, monkeyp
         path = write_oag_parquet(tmp_path / "loc.parquet", _location_rows())
         extract_oag_codes(str(path), "ap-northeast-1")
     assert [p for p in tmp_root.iterdir() if p.name.startswith("flight-time-mcp-b01-")] == []
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [({}, False), ({"install_extensions": True}, True), ({"install_extensions": False}, False)],
+    ids=["default", "true", "explicit-false"],
+)
+def test_ut_orc_003_install_extensions_をキーワードで_oagloader_に渡す(monkeypatch, kwargs, expected):
+    factory = MagicMock(name="OagLoader")
+    monkeypatch.setattr(oag_codes_module, "OagLoader", factory)
+    extract_oag_codes("/x/oag.parquet", "ap-northeast-1", **kwargs)
+    factory.assert_called_once_with("ap-northeast-1", install_extensions=expected)
+
+
+def test_ut_orc_003_install_extensions_は位置引数で渡せない():
+    with pytest.raises(TypeError):
+        extract_oag_codes("/x/oag.parquet", "ap-northeast-1", True)  # type: ignore[misc]

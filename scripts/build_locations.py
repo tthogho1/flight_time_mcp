@@ -17,12 +17,24 @@ from locations_builder.merge import MASTER_FILES, MasterData, build_master, read
 from locations_builder.oag_codes import extract_oag_codes
 from locations_builder.ourairports import fetch_ourairports
 from locations_builder.wikidata import fetch_wikidata
+from pydantic import TypeAdapter, ValidationError
 
 from flight_time_mcp.config import DEFAULT_AWS_REGION, DEFAULT_OAG_PARQUET_URI
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = ROOT / "data" / "locations"
 DEFAULT_MANUAL = ROOT / "scripts" / "data" / "manual_aliases.csv"
+
+
+def _env_flag(name: str) -> bool:
+    """Read a boolean environment variable the same way the server's Settings does (pydantic)."""
+    value = os.environ.get(name)
+    if value is None:
+        return False
+    try:
+        return TypeAdapter(bool).validate_python(value)
+    except ValidationError:
+        raise SystemExit(f"{name} must be a boolean (true/false): {value!r}") from None
 
 
 def main() -> int:
@@ -32,10 +44,19 @@ def main() -> int:
     parser.add_argument("--aws-region", default=os.environ.get("AWS_REGION", DEFAULT_AWS_REGION))
     parser.add_argument("--manual", type=Path, default=DEFAULT_MANUAL)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    # Development helper: install the DuckDB httpfs/aws extensions if they are missing
+    parser.add_argument(
+        "--install-extensions",
+        action=argparse.BooleanOptionalAction,
+        default=None,  # not given: read DUCKDB_INSTALL_EXTENSIONS (so the option wins over a bad value)
+    )
     args = parser.parse_args()
 
     print("1/4 Extracting airport and city codes from the OAG data")
-    oag = extract_oag_codes(args.oag_uri, args.aws_region)
+    install_extensions = (
+        _env_flag("DUCKDB_INSTALL_EXTENSIONS") if args.install_extensions is None else args.install_extensions
+    )
+    oag = extract_oag_codes(args.oag_uri, args.aws_region, install_extensions=install_extensions)
     print(f"  {len(oag)} airports, {len({a.city_code for a in oag.values()})} cities")
 
     try:

@@ -3,19 +3,20 @@
 | 項目 | 内容 |
 |---|---|
 | 作成日 | 2026-12-02 |
-| 更新日 | 2026-12-13（S3 取得を boto3 ダウンロードから DuckDB httpfs による直接読み込みに変更したことに伴い、3-1 を `fetch` から `prepare_source` に書き換え） |
-| 入力資料 | `docs/specs/detailed-design.md` 0.3（1-1 起動とデータ読み込み、2-3 クラス・モジュール一覧、4-2 OAG 生データからの変換、5-1 定数（S3 のタイムアウト・リトライ・シークレット名）、5-2 OAG のコード値、5-3 メッセージ、6-2 Amazon S3、7-2 テストデータ） |
-| 対象 | `src/flight_time_mcp/data/oag.py` の `OagLoader`（`prepare_source` / `load_flights` / `extract_location_codes` / `_load_raw` / `_build_flights`）、`FlightsBuildStats`、`data/oag_schema.py` の列定義、`data/sql.py` の S3 設定用 SQL（`DISABLE_EXTENSION_AUTOINSTALL`、`SET_S3_HTTP_OPTIONS`、`CREATE_S3_SECRET`、`S3_SECRET_NAME`） |
+| 更新日 | 2026-12-13（S3 取得を boto3 ダウンロードから DuckDB httpfs による直接読み込みに変更したことに伴い、3-1 を `fetch` から `prepare_source` に書き換え。開発時だけ DuckDB 拡張（httpfs・aws）を自動インストールする `install_extensions` に伴い、UT-OAG-005 を補足し UT-OAG-062〜067 を追加） |
+| 入力資料 | `docs/specs/detailed-design.md` 0.3（1-1 起動とデータ読み込み、2-3 クラス・モジュール一覧、4-2 OAG 生データからの変換、5-1 定数（S3 のタイムアウト・リトライ・シークレット名）と環境変数 `DUCKDB_INSTALL_EXTENSIONS`、5-2 OAG のコード値・ログのイベント種別 `duckdb_extension_installed`、5-3 メッセージ、6-2 Amazon S3（拡張の入手）、7-2 テストデータ、9 章） |
+| 対象 | `src/flight_time_mcp/data/oag.py` の `OagLoader`（`__init__(aws_region, *, install_extensions=False)` / `prepare_source` / `_load_extensions` / `_install_and_load` / `load_flights` / `extract_location_codes` / `_load_raw` / `_build_flights`）、`_try_execute`、`FlightsBuildStats`、`data/oag_schema.py` の列定義、`data/sql.py` の S3 設定用 SQL（`DISABLE_EXTENSION_AUTOINSTALL`、`S3_EXTENSIONS`、`LOAD_S3_EXTENSIONS`、`INSTALL_S3_EXTENSIONS`、`SET_S3_HTTP_OPTIONS`、`CREATE_S3_SECRET`、`S3_SECRET_NAME`） |
 | 実行手段 | すべて pytest（`tests/unit/test_oag_loader.py`） |
 
 ## 1. テスト方針
 
 - `OagLoader` は「読み込み元の準備（`prepare_source(cur, uri)`）」と「読み込み・変換（`load_flights` / `extract_location_codes`）」の 2 責務を持つ。`prepare_source` は、ローカルパスなら存在を確認してそのまま返し、`s3://` なら DuckDB の httpfs / aws 拡張を使って S3 を直接読めるようにカーソルを設定して URI を返す（ファイルのダウンロード・コピーはしない）。変換は**実際の DuckDB（インメモリ）と小さな Parquet**で確認する（SQL の挙動そのものが検証対象のため、DuckDB はモックしない）。
 - `prepare_source` は **DuckDB カーソルのモック**（`MagicMock(spec=duckdb.DuckDBPyConnection)`）で確認する。カーソルの `execute` に渡された SQL（と引数）を順に記録し、実行された SQL の内容と順序、失敗時の例外変換を検証する。拡張のインストールやネットワーク接続は発生しない（外部ネットワーク（S3）には接続しない）。ローカルパスの確認は `tmp_path` のファイルで行う。
+- 拡張の自動インストール（`install_extensions=True`、開発時のみ）も同じカーソルのモックで確認する。「特定の SQL（`LOAD httpfs` など）の n 回目の実行だけが `duckdb.IOException` を送出する」モックを用い、実行された SQL の順序（`LOAD` → 失敗 → `INSTALL` → `LOAD`）と、`caplog` で取得した WARNING `duckdb_extension_installed` の件数・`extension` の値を検証する。実際の `INSTALL`（拡張のダウンロード）は行わない。
 - `load_flights` / `extract_location_codes` の読み込み元引数は `source: str`（ローカルパスまたは `s3://` URI の文字列）。テストでは `str(path)` を渡す。
 - 除外条件（設計 4-2 SQL-L02、5-2）は「残す値」と「除外する値」の両方を確認する。除外条件は 1 行ずつ独立に確認し、他の列は正常値（FX-OAG-BASE）にしておく。
 - 時刻・所要時間・日のずれは境界値（0 / 1439 / 1440、ELPTIM の 0 と 1）を確認する。
-- ログ（`rows_dropped`）は `caplog` で、イベント名・レベル・件数を確認する。
+- ログ（`rows_dropped`、`duckdb_extension_installed`）は `caplog` で、イベント名・レベル・件数を確認する。
 
 ## 2. テストデータ方針
 
@@ -175,6 +176,7 @@
   4. `SET http_timeout = 10`
   5. `SET http_retries = 2`
   6. `sql.CREATE_S3_SECRET` と、パラメータ `{"region": "ap-northeast-1"}`
+- `INSTALL` で始まる SQL が含まれないこと（既定では拡張をインストールしない）
 
 ## UT-OAG-004 S3 シークレットの SQL の内容
 
@@ -185,7 +187,7 @@
 
 ### 概要
 
-S3 の認証が認証情報チェーン（IAM ロール等）で行われ、リージョンが SQL に埋め込まれずパラメータで渡されること、拡張の自動インストールが無効にされることを、SQL 定数の内容で確認する（設計 6-2。認証情報をコード・SQL に書かない）。
+S3 の認証が認証情報チェーン（IAM ロール等）で行われ、リージョンが SQL に埋め込まれずパラメータで渡されること、拡張の自動インストールが無効にされることを、SQL 定数の内容で確認する（設計 6-2。認証情報をコード・SQL に書かない）。あわせて、拡張名と LOAD / INSTALL 文の定数の対応を確認する。
 
 ### 前提条件
 
@@ -193,7 +195,7 @@ S3 の認証が認証情報チェーン（IAM ロール等）で行われ、リ�
 
 ### 入力
 
-- `sql.CREATE_S3_SECRET`、`sql.S3_SECRET_NAME`、`sql.DISABLE_EXTENSION_AUTOINSTALL`
+- `sql.CREATE_S3_SECRET`、`sql.S3_SECRET_NAME`、`sql.DISABLE_EXTENSION_AUTOINSTALL`、`sql.S3_EXTENSIONS`、`sql.LOAD_S3_EXTENSIONS`、`sql.INSTALL_S3_EXTENSIONS`
 
 ### 期待結果
 
@@ -201,6 +203,7 @@ S3 の認証が認証情報チェーン（IAM ロール等）で行われ、リ�
 - `CREATE_S3_SECRET` に `SECRET <S3_SECRET_NAME> `（シークレット名は定数 `S3_SECRET_NAME` から組み立てられている）が含まれること
 - `CREATE_S3_SECRET` に `REGION $region`（名前付きパラメータ）が含まれ、具体的なリージョン名・アクセスキー等の値が含まれないこと
 - `DISABLE_EXTENSION_AUTOINSTALL == "SET autoinstall_known_extensions = false"` であること
+- `S3_EXTENSIONS == ("httpfs", "aws")`、`LOAD_S3_EXTENSIONS == ("LOAD httpfs", "LOAD aws")`、`INSTALL_S3_EXTENSIONS == ("INSTALL httpfs", "INSTALL aws")` であること（3 つの長さが同じで、同じ順序で対応すること）
 
 ## UT-OAG-005 S3 の設定に失敗
 
@@ -211,7 +214,7 @@ S3 の認証が認証情報チェーン（IAM ロール等）で行われ、リ�
 
 ### 概要
 
-S3 の設定中に DuckDB が例外を送出した場合、`DataLoadError`（原因の例外を連鎖）に変換されることを確認する。拡張の読み込み失敗と、それ以外の設定失敗でメッセージが区別される（設計 6-2 エラー）。
+S3 の設定中に DuckDB が例外を送出した場合、`DataLoadError`（原因の例外を連鎖）に変換されることを確認する。拡張の読み込み失敗と、それ以外の設定失敗でメッセージが区別される（設計 6-2 エラー）。拡張の読み込み失敗（a・b）の詳細（対処方法を示す文言、`INSTALL` を実行しないこと）は UT-OAG-062 で確認する。
 
 ### 前提条件
 
@@ -261,6 +264,189 @@ S3 の設定中に DuckDB が例外を送出した場合、`DataLoadError`（原
 
 - いずれも `DataLoadError`（メッセージに `invalid S3 URI` と入力の URI）が発生すること
 - `mock_cur.execute` が呼ばれないこと（SQL を実行しない）
+
+## UT-OAG-062 install_extensions=False では LOAD に失敗しても INSTALL を実行しない（2026-12-13 追加）
+
+- **ID**: UT-OAG-062
+- **観点**: 例外ハンドリング
+- **実行手段**: pytest
+- **理由**: -
+
+### 概要
+
+既定（`install_extensions=False`）では、拡張の LOAD が失敗しても `INSTALL` を実行せず、対処方法（手動インストール、または開発時の環境変数）を示す `DataLoadError` になることを確認する（設計 6-2「拡張の入手」、5-1 `DUCKDB_INSTALL_EXTENSIONS`）。UT-OAG-005 a/b の補強。
+
+### 前提条件
+
+- DuckDB カーソルのモック（`mock_cur`）。`execute` の呼び出しを順に記録する。`execute` が、下記の SQL を実行しようとしたときだけ `duckdb.IOException("boom")`（`error`）を送出する
+- `caplog` を `WARNING` 以上で取得
+
+### 入力
+
+| ケース | 失敗させる SQL |
+|---|---|
+| a | `LOAD httpfs` |
+| b | `LOAD aws` |
+
+- 各ケースで `OagLoader("ap-northeast-1")`（`install_extensions` 省略）と、明示的に `install_extensions=False` を渡した場合の両方で `prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")` を呼ぶ
+
+### 期待結果
+
+- `DataLoadError` が発生し、メッセージに次の 3 つがすべて含まれること
+  - `failed to load the DuckDB httpfs/aws extensions`
+  - `INSTALL httpfs; INSTALL aws;`
+  - `DUCKDB_INSTALL_EXTENSIONS=true`
+- `__cause__` が `error` と同一のオブジェクトであること
+- `mock_cur.execute` に `INSTALL httpfs` / `INSTALL aws`（`sql.INSTALL_S3_EXTENSIONS`）が一度も渡されないこと
+- `event == "duckdb_extension_installed"` のログがないこと
+- LOAD の失敗以降の SQL（`SET http_timeout`、`CREATE_S3_SECRET`）が実行されないこと
+
+## UT-OAG-063 install_extensions=True: httpfs の LOAD に失敗したら INSTALL して再 LOAD する（2026-12-13 追加）
+
+- **ID**: UT-OAG-063
+- **観点**: 条件分岐
+- **実行手段**: pytest
+- **理由**: -
+
+### 概要
+
+開発時用の `install_extensions=True` で、`LOAD httpfs` だけが 1 回目に失敗した場合、`INSTALL httpfs` → `LOAD httpfs` → `LOAD aws` の順に実行して成功し、WARNING `duckdb_extension_installed`（`extension=httpfs`）を 1 件出すことを確認する（設計 5-2 ログのイベント種別、6-2）。
+
+### 前提条件
+
+- DuckDB カーソルのモック（`mock_cur`）。`execute` の呼び出しを順に記録する。`LOAD httpfs` は 1 回目だけ `duckdb.IOException("not installed")` を送出し、2 回目以降と他の SQL は成功する
+- `caplog` を `WARNING` 以上で取得
+- `OagLoader("ap-northeast-1", install_extensions=True)`
+
+### 入力
+
+- `prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")`
+
+### 期待結果
+
+- 戻り値が入力の URI 文字列と等しいこと
+- `execute` の呼び出しが、次の順序で始まること
+  1. `sql.DISABLE_EXTENSION_AUTOINSTALL`
+  2. `LOAD httpfs`（失敗）
+  3. `INSTALL httpfs`
+  4. `LOAD httpfs`（成功）
+  5. `LOAD aws`（成功）
+  - 続けて UT-OAG-003 の 4〜6（タイムアウト・リトライ・シークレット作成）が実行されること。`INSTALL aws` は実行されないこと
+- `event == "duckdb_extension_installed"` のログがちょうど 1 件で、レベルが `WARNING`、`extension == "httpfs"` であること
+
+## UT-OAG-064 install_extensions=True: 両方の拡張の LOAD に失敗したら両方 INSTALL する（2026-12-13 追加）
+
+- **ID**: UT-OAG-064
+- **観点**: 組み合わせ
+- **実行手段**: pytest
+- **理由**: -
+
+### 概要
+
+`LOAD httpfs` と `LOAD aws` の両方が 1 回目に失敗した場合、それぞれ INSTALL して再 LOAD し、WARNING が 2 件出ることを確認する。
+
+### 前提条件
+
+- UT-OAG-063 と同じ。ただし `LOAD httpfs` と `LOAD aws` がともに 1 回目だけ失敗する
+
+### 入力
+
+- `prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")`
+
+### 期待結果
+
+- 戻り値が入力の URI 文字列と等しいこと
+- 拡張に関する `execute` の順序が `DISABLE_EXTENSION_AUTOINSTALL`、`LOAD httpfs`（失敗）、`INSTALL httpfs`、`LOAD httpfs`、`LOAD aws`（失敗）、`INSTALL aws`、`LOAD aws` であること
+- `event == "duckdb_extension_installed"` のログがちょうど 2 件（WARNING）で、`extension` が順に `httpfs`、`aws` であること
+
+## UT-OAG-065 install_extensions=True でも LOAD が成功すれば INSTALL せず警告も出さない（2026-12-13 追加）
+
+- **ID**: UT-OAG-065
+- **観点**: 条件分岐
+- **実行手段**: pytest
+- **理由**: -
+
+### 概要
+
+拡張が既にインストール済みで LOAD が成功する場合は、`install_extensions=True` でも INSTALL を実行せず、`duckdb_extension_installed` も出さない（余計なダウンロードをしない）ことを確認する。
+
+### 前提条件
+
+- DuckDB カーソルのモック（`mock_cur`）。すべての `execute` が成功する
+- `OagLoader("ap-northeast-1", install_extensions=True)`、`caplog` を `WARNING` 以上で取得
+
+### 入力
+
+- `prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")`
+
+### 期待結果
+
+- 戻り値が入力の URI 文字列と等しいこと
+- `execute` の呼び出しが UT-OAG-003 の 6 件とちょうど一致すること（`INSTALL` を含まない）
+- `event == "duckdb_extension_installed"` のログが 0 件であること
+
+## UT-OAG-066 install_extensions=True: INSTALL または INSTALL 後の LOAD に失敗（2026-12-13 追加）
+
+- **ID**: UT-OAG-066
+- **観点**: 例外ハンドリング
+- **実行手段**: pytest
+- **理由**: -
+
+### 概要
+
+INSTALL 自体の失敗（オフライン等）、または INSTALL 後の再 LOAD の失敗が、`DataLoadError`（`failed to install the DuckDB <拡張名> extension`、原因の例外を連鎖）に変換され、失敗した拡張の成功を示す WARNING が出ないことを確認する。
+
+### 前提条件
+
+- DuckDB カーソルのモック（`mock_cur`）。`execute` が下記のとおり失敗する。送出する例外は `duckdb.IOException("boom")`（`error`）
+- `OagLoader("ap-northeast-1", install_extensions=True)`、`caplog` を `WARNING` 以上で取得
+
+### 入力
+
+| ケース | 失敗させる SQL | 期待するメッセージ |
+|---|---|---|
+| a | `LOAD httpfs`（1 回目）と `INSTALL httpfs` | `failed to install the DuckDB httpfs extension` |
+| b | `LOAD httpfs`（1 回目）と、INSTALL 後の `LOAD httpfs`（2 回目） | `failed to install the DuckDB httpfs extension` |
+| c | `LOAD aws`（1 回目）と `INSTALL aws`（`httpfs` の LOAD は成功） | `failed to install the DuckDB aws extension` |
+| d | `LOAD aws`（1 回目）と、INSTALL 後の `LOAD aws`（2 回目） | `failed to install the DuckDB aws extension` |
+
+- 各ケースで `prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")` を呼ぶ
+
+### 期待結果
+
+- いずれも `DataLoadError` が発生し、メッセージに上表の文言が含まれること
+- `__cause__` が `error` と同一のオブジェクトであること
+- `event == "duckdb_extension_installed"` のログが 0 件であること（INSTALL を試みた拡張が失敗しているため。c・d では `httpfs` の LOAD が成功しており INSTALL も実行されない）
+- 失敗後にタイムアウト設定・シークレット作成（`SET http_timeout`、`CREATE_S3_SECRET`）が実行されないこと
+
+## UT-OAG-067 install_extensions はキーワード専用で、既定は False（2026-12-13 追加）
+
+- **ID**: UT-OAG-067
+- **観点**: 正常値
+- **実行手段**: pytest
+- **理由**: -
+
+### 概要
+
+`OagLoader(aws_region, *, install_extensions=False)` のシグネチャを確認する。位置引数で誤って有効化されないこと、既定が無効であることを固定する（本番で INSTALL が走らないようにするため）。
+
+### 前提条件
+
+- DuckDB カーソルのモック（`mock_cur`）。`LOAD httpfs` が `duckdb.IOException` を送出する
+
+### 入力
+
+- (a) `OagLoader("ap-northeast-1")` で `prepare_source`
+- (b) `OagLoader("ap-northeast-1", install_extensions=True)` で `prepare_source`
+- (c) `OagLoader("ap-northeast-1", True)`（位置引数）
+- (d) `inspect.signature(OagLoader.__init__)`
+
+### 期待結果
+
+- (a) 既定で無効。`INSTALL` が実行されず `DataLoadError` になること
+- (b) 有効。`INSTALL httpfs` が実行されること
+- (c) `TypeError` が発生すること
+- (d) `install_extensions` の kind が `KEYWORD_ONLY`、既定値が `False` であること
 
 ### 3-2. 読み込み（列の割り当てと列数チェック）
 
@@ -1059,4 +1245,5 @@ Parquet の値に SQL 断片や制御文字が含まれていても、SQL とし
 | 本物の OAG データで 46,444 行になること | 総合テスト（`-m aws`）で確認する（設計 7-3） |
 | `ORDER BY DEPAPT, ARRAPT, dep_m` による物理的な並びと zonemap の効果 | 観測できない性能特性のため、性能テスト（総合）で確認する |
 | S3 の実接続・IAM 権限・httpfs / aws 拡張の実際の読み込み・タイムアウトとリトライの実動作・S3 上の Parquet の読み取り | 外部サービスのため単体では確認しない（`prepare_source` は実行する SQL の内容と順序までを確認する）。結合・総合テスト（実環境、`-m aws`）に委ねる |
+| 拡張の実際の `INSTALL`（ダウンロード・オフライン時の挙動） | 外部ネットワークが必要なため単体では確認しない。`install_extensions=True` は実行する SQL の順序とログまでを確認する（UT-OAG-063〜066） |
 | `DataLoader` との連携（例外変換・状態遷移） | `data-store-and-loader.md` で確認する |

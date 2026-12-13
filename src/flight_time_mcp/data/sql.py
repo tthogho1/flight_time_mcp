@@ -84,7 +84,10 @@ INDEXES_FLIGHTS = (
 
 # Extensions are installed into the image at build time; never download them at run time
 DISABLE_EXTENSION_AUTOINSTALL = "SET autoinstall_known_extensions = false"
-LOAD_S3_EXTENSIONS = ("LOAD httpfs", "LOAD aws")
+S3_EXTENSIONS = ("httpfs", "aws")
+LOAD_S3_EXTENSIONS = tuple(f"LOAD {name}" for name in S3_EXTENSIONS)
+# Only with DUCKDB_INSTALL_EXTENSIONS=true (development), when LOAD fails
+INSTALL_S3_EXTENSIONS = tuple(f"INSTALL {name}" for name in S3_EXTENSIONS)
 # Credentials come from the AWS default chain (ECS task role, AWS_PROFILE, environment variables)
 S3_SECRET_NAME = "oag_s3"  # noqa: S105 name of a DuckDB secret object, not a credential
 CREATE_S3_SECRET = (

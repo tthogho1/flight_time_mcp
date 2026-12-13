@@ -23,8 +23,8 @@ Requirements: [uv](https://docs.astral.sh/uv/), Python 3.14, and AWS credentials
 ```bash
 uv sync
 # DuckDB reads the OAG Parquet directly from S3 with its httpfs and aws extensions.
-# Install them once; the server never downloads extensions at run time
-uv run python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL aws')"
+# For local development, let the server install them on first start if they are missing
+export DUCKDB_INSTALL_EXTENSIONS=true
 export MCP_API_KEY="$(openssl rand -hex 32)"   # at least 32 characters
 uv run python -m flight_time_mcp
 ```
@@ -47,6 +47,7 @@ curl -s localhost:8000/health
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | |
 | `LOG_LEVEL` | `INFO` | |
 | `DUCKDB_MEMORY_LIMIT` | `512MB` | |
+| `DUCKDB_INSTALL_EXTENSIONS` | `false` | **Development only.** If `true`, install the DuckDB `httpfs`/`aws` extensions when they are missing (once, into `~/.duckdb/extensions`). Leave it unset in production: the Docker image already has them |
 
 ### Docker
 

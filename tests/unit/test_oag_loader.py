@@ -1,5 +1,6 @@
 """単体テスト: OagLoader（docs/tests/unit/oag-loader.md）。"""
 
+import inspect
 import logging
 from collections.abc import Iterator
 from datetime import date
@@ -121,6 +122,9 @@ def test_ut_oag_004_s3_の認証は認証情報チェーンでリージョンは
     assert f"SECRET {sql.S3_SECRET_NAME} " in sql.CREATE_S3_SECRET
     assert "REGION $region" in sql.CREATE_S3_SECRET
     assert sql.DISABLE_EXTENSION_AUTOINSTALL == "SET autoinstall_known_extensions = false"
+    assert sql.S3_EXTENSIONS == ("httpfs", "aws")
+    assert sql.LOAD_S3_EXTENSIONS == ("LOAD httpfs", "LOAD aws")
+    assert sql.INSTALL_S3_EXTENSIONS == ("INSTALL httpfs", "INSTALL aws")
 
 
 @pytest.mark.parametrize(
@@ -154,6 +158,124 @@ def test_ut_oag_006_s3_の_uri_が不正(loader, mock_cur, uri):
     assert "invalid S3 URI" in str(exc_info.value)
     assert uri in str(exc_info.value)
     mock_cur.execute.assert_not_called()
+
+
+def _failing_cursor(mock_cur: MagicMock, failing: set[str]) -> MagicMock:
+    """failing に含まれる SQL を実行したら duckdb.IOException を送出するカーソル。"""
+
+    def execute(statement, *args):
+        if statement in failing:
+            raise duckdb.IOException(f"cannot run {statement}")
+
+    mock_cur.execute.side_effect = execute
+    return mock_cur
+
+
+def _installed_events(caplog) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if getattr(r, "event", None) == "duckdb_extension_installed"]
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["default", "explicit-false"])
+def test_ut_oag_062_install_extensions_false_では_install_しない(mock_cur, caplog, explicit):
+    loader = (
+        OagLoader("ap-northeast-1", install_extensions=False) if explicit else OagLoader("ap-northeast-1")
+    )
+    _failing_cursor(mock_cur, {"LOAD httpfs"})
+    with pytest.raises(DataLoadError) as exc_info:
+        loader.prepare_source(mock_cur, S3_URI)
+    message = str(exc_info.value)
+    assert "failed to load the DuckDB httpfs/aws extensions" in message
+    assert "INSTALL httpfs; INSTALL aws;" in message
+    assert "DUCKDB_INSTALL_EXTENSIONS=true" in message
+    assert not any(args[0].startswith("INSTALL") for args in _executed(mock_cur))
+    assert _installed_events(caplog) == []
+
+
+def test_ut_oag_063_httpfs_の_load_失敗で_install_して再_load(mock_cur, caplog):
+    caplog.set_level(logging.WARNING)
+    calls: list[str] = []
+    loaded: set[str] = set()
+
+    def execute(statement, *args):
+        calls.append(statement)
+        if statement == "INSTALL httpfs":
+            loaded.add("httpfs")
+        if statement == "LOAD httpfs" and "httpfs" not in loaded:
+            raise duckdb.IOException("httpfs is not installed")
+
+    mock_cur.execute.side_effect = execute
+    result = OagLoader("ap-northeast-1", install_extensions=True).prepare_source(mock_cur, S3_URI)
+    assert result == S3_URI
+    assert calls[:5] == [
+        sql.DISABLE_EXTENSION_AUTOINSTALL,
+        "LOAD httpfs",
+        "INSTALL httpfs",
+        "LOAD httpfs",
+        "LOAD aws",
+    ]
+    events = _installed_events(caplog)
+    assert [(r.levelname, r.extension) for r in events] == [("WARNING", "httpfs")]
+
+
+def test_ut_oag_064_両方の_load_失敗で両方_install(mock_cur, caplog):
+    caplog.set_level(logging.WARNING)
+    calls: list[str] = []
+    installed: set[str] = set()
+
+    def execute(statement, *args):
+        calls.append(statement)
+        if statement.startswith("INSTALL "):
+            installed.add(statement.removeprefix("INSTALL "))
+        if statement.startswith("LOAD ") and statement.removeprefix("LOAD ") not in installed:
+            raise duckdb.IOException("not installed")
+
+    mock_cur.execute.side_effect = execute
+    assert OagLoader("ap-northeast-1", install_extensions=True).prepare_source(mock_cur, S3_URI) == S3_URI
+    assert [c for c in calls if c.startswith("INSTALL")] == ["INSTALL httpfs", "INSTALL aws"]
+    assert [r.extension for r in _installed_events(caplog)] == ["httpfs", "aws"]
+
+
+def test_ut_oag_065_load_が成功すれば_install_しない(mock_cur, caplog):
+    caplog.set_level(logging.WARNING)
+    OagLoader("ap-northeast-1", install_extensions=True).prepare_source(mock_cur, S3_URI)
+    assert not any(args[0].startswith("INSTALL") for args in _executed(mock_cur))
+    assert _installed_events(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "failing"),
+    [
+        ("httpfs", {"LOAD httpfs", "INSTALL httpfs"}),
+        ("aws", {"LOAD aws", "INSTALL aws"}),
+        ("httpfs", {"LOAD httpfs"}),  # INSTALL は成功しても、再 LOAD に失敗
+        ("aws", {"LOAD aws"}),
+    ],
+    ids=["a-install-httpfs", "b-install-aws", "c-reload-httpfs", "d-reload-aws"],
+)
+def test_ut_oag_066_install_または再_load_の失敗(mock_cur, caplog, name, failing):
+    caplog.set_level(logging.WARNING)
+    errors: list[Exception] = []
+
+    def execute(statement, *args):
+        if statement in failing:
+            error = duckdb.IOException(f"cannot run {statement}")
+            errors.append(error)
+            raise error
+
+    mock_cur.execute.side_effect = execute
+    with pytest.raises(DataLoadError) as exc_info:
+        OagLoader("ap-northeast-1", install_extensions=True).prepare_source(mock_cur, S3_URI)
+    assert f"failed to install the DuckDB {name} extension" in str(exc_info.value)
+    assert exc_info.value.__cause__ is errors[-1]
+    assert _installed_events(caplog) == []
+
+
+def test_ut_oag_067_install_extensions_はキーワード専用で既定は_false():
+    parameter = inspect.signature(OagLoader).parameters["install_extensions"]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is False
+    with pytest.raises(TypeError):
+        OagLoader("ap-northeast-1", True)  # type: ignore[misc]
 
 
 # --------------------------------------------------------------------------

@@ -3,8 +3,8 @@
 | 項目 | 内容 |
 |---|---|
 | 作成日 | 2026-12-02 |
-| 更新日 | 2026-12-13（OAG の S3 取得を DuckDB httpfs による直接読み込みに変更したことに伴い、UT-LOADER-003・004・009・010・011 を `fetch` から `prepare_source` に合わせて変更） |
-| 入力資料 | `docs/specs/detailed-design.md` 0.3（1-1 起動とデータ読み込み、2-1 クラス図、2-5 `DataStore.cursor()`、3-2 エラー処理、3-4 禁止事項 4・5、4-1 DDL、4-2 OAG 生データからの変換、4-3 読み込み後の処理、5-2 データ状態・ログイベント、6-2 Amazon S3） |
+| 更新日 | 2026-12-13（OAG の S3 取得を DuckDB httpfs による直接読み込みに変更したことに伴い、UT-LOADER-003・004・009・010・011 を `fetch` から `prepare_source` に合わせて変更。開発時だけ DuckDB 拡張を自動インストールする設定 `duckdb_install_extensions` に伴い、UT-LOADER-017 を更新） |
+| 入力資料 | `docs/specs/detailed-design.md` 0.3（1-1 起動とデータ読み込み、2-1 クラス図、2-2 `DataLoader`、2-5 `DataStore.cursor()`、3-2 エラー処理、3-4 禁止事項 4・5、4-1 DDL、4-2 OAG 生データからの変換、4-3 読み込み後の処理、5-1 環境変数 `DUCKDB_INSTALL_EXTENSIONS`、5-2 データ状態・ログイベント、6-2 Amazon S3（拡張の入手）） |
 | 対象 | `data/store.py`（`DataStore`、`StoreState`、`StoreSnapshot`、`LoadStats`、`fetch_dicts`、`fetch_scalar`）、`errors.py`、`data/loader.py`（`DataLoader`）、`data/master.py`（`LocationMasterLoader`） |
 | 実行手段 | すべて pytest（`tests/unit/test_store.py`、`test_loader.py`、`test_master.py`） |
 
@@ -26,7 +26,7 @@
   - `cities.csv`: `city_code,country,name_en,name_ja`
   - `airports.csv`: `airport_code,city_code,country,name_en,name_ja,departure_flight_count`
   - `aliases.csv`: `alias_norm,alias,kind,code,source`
-- **test_settings(...)**: `Settings(mcp_api_key="k"*32, oag_parquet_uri=<パス>, locations_dir=<ディレクトリ>)` を返すヘルパー（環境変数に依存しない）。
+- **test_settings(...)**: `Settings(mcp_api_key="k"*32, oag_parquet_uri=<パス>, locations_dir=<ディレクトリ>)` を返すヘルパー（環境変数に依存しない。`duckdb_install_extensions` などの項目もキーワードで上書きできる）。
 - 作る DB はすべてインメモリで、テストごとに新しい `DataStore()` を使う。
 
 ## 3. テストケース一覧
@@ -874,29 +874,36 @@ DuckDB の制約違反（主キーの重複）が、`DataLoadError` に変換さ
 - `RuntimeError` が発生すること（`DataLoadError` に変換されない）
 - `flights` の件数が 15 のまま、`snapshot()` が `READY` のままであること
 
-## UT-LOADER-017 既定の OagLoader にはリージョンが渡される
+## UT-LOADER-017 既定の OagLoader には region と install_extensions が渡される
 
 - **ID**: UT-LOADER-017
-- **観点**: 正常値
+- **観点**: 組み合わせ
 - **実行手段**: pytest
 - **理由**: -
 
 ### 概要
 
-`oag` を注入しない場合に、`Settings.aws_region` で `OagLoader` が作られることを確認する。
+`oag` を注入しない場合に、`OagLoader(region, install_extensions=Settings.duckdb_install_extensions)` の形で作られることを確認する。`install_extensions` はキーワード引数で渡され、`Settings.duckdb_install_extensions` の値（既定 `False`、開発時のみ `True`。設計 5-1 `DUCKDB_INSTALL_EXTENSIONS`）がそのまま反映される。
 
 ### 前提条件
 
 - `flight_time_mcp.data.loader.OagLoader` をモックに差し替える
-- `test_settings(aws_region="us-east-1")`
+- `test_settings` で、次のケースの設定を作る
 
 ### 入力
 
-- `DataLoader(settings)`
+| ケース | Settings |
+|---|---|
+| a | `aws_region="us-east-1"`（`duckdb_install_extensions` は既定の `False`） |
+| b | `aws_region="us-east-1"`、`duckdb_install_extensions=True` |
+
+- 各ケースで `DataLoader(settings)`
 
 ### 期待結果
 
-- `OagLoader` が `"us-east-1"` で 1 回だけ生成されること
+- a: `OagLoader` が 1 回だけ、`("us-east-1", install_extensions=False)` で生成されること
+- b: `OagLoader` が 1 回だけ、`("us-east-1", install_extensions=True)` で生成されること
+- どちらも `install_extensions` が位置引数ではなくキーワード引数として渡されること（`call_args.kwargs["install_extensions"]` で確認）
 
 ### 3-4. LocationMasterLoader
 
@@ -1142,6 +1149,7 @@ CSV の引用符・カンマ・改行・日本語・記号を含む値が、そ�
 |---|---|
 | `FAILED` への遷移・SIGTERM・`/health` の応答 | lifespan（`app.py`）の責務。結合テスト（`create_app` 全体）で確認する |
 | 本物の地点マスタ（`data/locations/*.csv`）の内容の妥当性 | B-01 の出力確認（総合テスト・手動確認）に委ねる |
-| S3 経由の取得（httpfs / aws 拡張の設定） | `oag-loader.md`（UT-OAG-003〜006）。実接続は総合テスト（`-m aws`） |
+| S3 経由の取得（httpfs / aws 拡張の設定）、拡張の自動インストール（`install_extensions`）の動作 | `oag-loader.md`（UT-OAG-003〜006、062〜067）。実接続は総合テスト（`-m aws`） |
+| `DUCKDB_INSTALL_EXTENSIONS` の真偽値の解釈 | `config-and-logging.md`（UT-CFG-015） |
 | DuckDB 内部の一時領域（スピルファイル等）が作られないこと | `tempfile` を通らず Python からは観測できないため、UT-LOADER-003 の対象外。必要なら性能・運用の確認（総合）で扱う |
 | `DataLoader` を別スレッドで動かす（`anyio.to_thread` / キャンセル） | `app.py` の lifespan の責務。結合テストで確認する |

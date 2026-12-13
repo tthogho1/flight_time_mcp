@@ -18,6 +18,7 @@ ENV_NAMES = (
     "PORT",
     "LOG_LEVEL",
     "DUCKDB_MEMORY_LIMIT",
+    "DUCKDB_INSTALL_EXTENSIONS",
 )
 VALID_KEY = "k" * 32
 
@@ -49,6 +50,7 @@ def test_ut_cfg_001_必須項目だけを指定したときの既定値(make_set
     assert s.port == 8000
     assert s.log_level == "INFO"
     assert s.duckdb_memory_limit == "512MB"
+    assert s.duckdb_install_extensions is False
     assert s.mcp_api_key.get_secret_value() == "k" * 32
 
 
@@ -62,6 +64,7 @@ def test_ut_cfg_002_すべての項目を環境変数で指定する(make_settin
         PORT="9000",
         LOG_LEVEL="DEBUG",
         DUCKDB_MEMORY_LIMIT="256MB",
+        DUCKDB_INSTALL_EXTENSIONS="true",
     )
     assert s.oag_parquet_uri == "/data/oag.parquet"
     assert s.aws_region == "us-east-1"
@@ -72,6 +75,7 @@ def test_ut_cfg_002_すべての項目を環境変数で指定する(make_settin
     assert isinstance(s.port, int)
     assert s.log_level == "DEBUG"
     assert s.duckdb_memory_limit == "256MB"
+    assert s.duckdb_install_extensions is True
 
 
 @pytest.mark.parametrize("length", [0, 1, 31])
@@ -126,6 +130,7 @@ def test_ut_cfg_007_public_dict(make_settings):
         "port",
         "log_level",
         "duckdb_memory_limit",
+        "duckdb_install_extensions",
     }
     assert "mcp_api_key" not in d
     assert d["locations_dir"] == "/data/locations"
@@ -134,6 +139,9 @@ def test_ut_cfg_007_public_dict(make_settings):
     assert isinstance(d["port"], int)
     dumped = json.dumps(d)
     assert "k" * 32 not in dumped
+    assert d["duckdb_install_extensions"] is False
+    with_flag = make_settings(MCP_API_KEY="k" * 32, DUCKDB_INSTALL_EXTENSIONS="true").public_dict()
+    assert with_flag["duckdb_install_extensions"] is True
 
 
 @pytest.mark.parametrize("port", ["0", "65536", "-1", "abc", "80.5", ""])
@@ -222,6 +230,29 @@ def test_ut_cfg_014_aws_region_の形式_受け付ける(make_settings, region):
 def test_ut_cfg_014_aws_region_の形式_エラー(make_settings, region):
     with pytest.raises(ValidationError, match="AWS_REGION must be an AWS region name"):
         make_settings(MCP_API_KEY=VALID_KEY, AWS_REGION=region)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, False), ("true", True), ("1", True), ("yes", True), ("false", False), ("0", False)],
+    ids=["unset", "true", "1", "yes", "false", "0"],
+)
+def test_ut_cfg_015_duckdb_install_extensions(make_settings, value, expected):
+    env = {"MCP_API_KEY": VALID_KEY}
+    if value is not None:
+        env["DUCKDB_INSTALL_EXTENSIONS"] = value
+    assert make_settings(**env).duckdb_install_extensions is expected
+
+
+def test_ut_cfg_015_duckdb_install_extensions_不正値(make_settings):
+    with pytest.raises(ValidationError, match="duckdb_install_extensions"):
+        make_settings(MCP_API_KEY=VALID_KEY, DUCKDB_INSTALL_EXTENSIONS="maybe")
+
+
+def test_ut_cfg_015_duckdb_install_extensions_小文字の環境変数名(clean_env):
+    clean_env.setenv("MCP_API_KEY", VALID_KEY)
+    clean_env.setenv("duckdb_install_extensions", "true")
+    assert Settings().duckdb_install_extensions is True
 
 
 def test_ut_cfg_013_既定値の定数():

@@ -152,6 +152,7 @@ def main_env(tmp_path, monkeypatch):
     monkeypatch.setattr(build_locations, "fetch_wikidata", mocks.wikidata)
     monkeypatch.delenv("OAG_PARQUET_URI", raising=False)
     monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("DUCKDB_INSTALL_EXTENSIONS", raising=False)
     monkeypatch.setattr(sys, "argv", ["build_locations.py", "--manual", str(manual), "--output", str(output)])
     mocks.manual = manual
     mocks.output = output
@@ -198,6 +199,7 @@ def test_ut_rep_013_main_a_既定値(main_env):
         "s3://wikivoyage-bucket/pages/oag-export/data",
         "ap-northeast-1",
     )
+    assert main_env.extract.call_args.kwargs == {"install_extensions": False}
 
 
 def test_ut_rep_013_main_b_環境変数(main_env, monkeypatch):
@@ -237,3 +239,34 @@ def test_ut_rep_014_print_report(capsys, tmp_path, skipped):
     assert "Airports not in OurAirports: 1" in out
     assert "B" in out
     assert ("airport:XXX:どこか" in out) is bool(skipped)
+
+
+@pytest.mark.parametrize(
+    ("env", "argv", "expected"),
+    [
+        (None, [], False),
+        ("true", [], True),
+        ("1", [], True),
+        ("0", [], False),
+        (None, ["--install-extensions"], True),
+        ("true", ["--no-install-extensions"], False),
+        ("false", ["--install-extensions"], True),
+        ("maybe", ["--no-install-extensions"], False),
+        ("maybe", ["--install-extensions"], True),
+    ],
+    ids=["d", "e", "e-1", "e-0", "f", "g", "h", "i", "j"],
+)
+def test_ut_rep_013_main_install_extensions(main_env, monkeypatch, env, argv, expected):
+    if env is not None:
+        monkeypatch.setenv("DUCKDB_INSTALL_EXTENSIONS", env)
+    monkeypatch.setattr(sys, "argv", [*sys.argv, *argv])
+    assert build_locations.main() == 0
+    assert main_env.extract.call_args.kwargs == {"install_extensions": expected}
+
+
+def test_ut_rep_013_main_k_環境変数が不正値で引数なし(main_env, monkeypatch):
+    monkeypatch.setenv("DUCKDB_INSTALL_EXTENSIONS", "maybe")
+    with pytest.raises(SystemExit, match="DUCKDB_INSTALL_EXTENSIONS must be a boolean"):
+        build_locations.main()
+    main_env.extract.assert_not_called()
+    assert not main_env.output.exists()

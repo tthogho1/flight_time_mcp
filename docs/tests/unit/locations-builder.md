@@ -3,9 +3,9 @@
 | 項目 | 内容 |
 |---|---|
 | 作成日 | 2026-12-02 |
-| 更新日 | 2026-12-13（OAG の S3 取得を DuckDB httpfs による直接読み込みに変更したことに伴い、UT-ORC-002 を「Python 側で一時ディレクトリを作らない」確認に変更。`print_report` の表示を英語にしたことに伴い、UT-REP-014 の期待する文言を変更） |
-| 入力資料 | `docs/specs/detailed-design.md` 0.3（1-9 地点マスタ作成（アクティビティ図・行政区画名の判定表）、2-3 地点マスタ作成のクラス・関数、2-4 共通化、6-5 OurAirports、6-6 Wikidata、9-1 地点マスタの都市名・書き出し） |
-| 対象 | `scripts/locations_builder/merge.py`（`build_master`・`read_manual_aliases`・`write_master`）、`http.py`（`with_retry`・`_retry_after_seconds`・`new_client`）、`ourairports.py`（`parse_ourairports`・`fetch_ourairports`）、`wikidata.py`（`parse_bindings`・`choose_items`・`fetch_wikidata`）、`oag_codes.py`（`extract_oag_codes`）、`scripts/build_locations.py`（`main`・`replace_master_files`・`print_report`） |
+| 更新日 | 2026-12-13（OAG の S3 取得を DuckDB httpfs による直接読み込みに変更したことに伴い、UT-ORC-002 を「Python 側で一時ディレクトリを作らない」確認に変更。`print_report` の表示を英語にしたことに伴い、UT-REP-014 の期待する文言を変更。開発時だけ DuckDB 拡張を自動インストールする `install_extensions`（`--install-extensions` / `--no-install-extensions` / `DUCKDB_INSTALL_EXTENSIONS`）に伴い、UT-REP-013 を拡張し UT-ORC-003 を追加） |
+| 入力資料 | `docs/specs/detailed-design.md` 0.3（1-9 地点マスタ作成（アクティビティ図・行政区画名の判定表）、2-3 地点マスタ作成のクラス・関数（`extract_oag_codes`）、2-4 共通化、5-1 環境変数 `DUCKDB_INSTALL_EXTENSIONS`、6-2 Amazon S3（拡張の入手）、6-5 OurAirports、6-6 Wikidata、9-1 地点マスタの都市名・書き出し） |
+| 対象 | `scripts/locations_builder/merge.py`（`build_master`・`read_manual_aliases`・`write_master`）、`http.py`（`with_retry`・`_retry_after_seconds`・`new_client`）、`ourairports.py`（`parse_ourairports`・`fetch_ourairports`）、`wikidata.py`（`parse_bindings`・`choose_items`・`fetch_wikidata`）、`oag_codes.py`（`extract_oag_codes(uri, region, *, install_extensions=False)`）、`scripts/build_locations.py`（`main`・`_env_flag`・`replace_master_files`・`print_report`） |
 | 実行手段 | すべて pytest（`tests/unit/test_locations_builder_*.py`。`scripts/` を `sys.path` に加える設定を `conftest.py` に置く） |
 
 ## 1. テスト方針
@@ -14,7 +14,8 @@
 - **外部ネットワーク（S3・OurAirports・Wikidata）には接続しない**。
   - 組み立て（`build_master`）は、`OagAirport` / `OurAirport` / `WikidataAirport` / `ManualAlias` のデータクラスをテスト内で直接作って渡す（HTTP・ファイルは使わない）。
   - HTTP 取得（`with_retry`・`fetch_ourairports`・`fetch_wikidata`）は、`httpx.MockTransport` を持つクライアントに差し替え（`new_client` をパッチ）、`time.sleep` もパッチして待たない。
-  - OAG の取得（`extract_oag_codes`）は、ローカルの小さな Parquet（`oag-loader.md` の作り方）を使う。ローカルパスなので S3 の設定（`OagLoader.prepare_source` の S3 分岐）は通らない。
+  - OAG の取得（`extract_oag_codes`）は、ローカルの小さな Parquet（`oag-loader.md` の作り方）を使う。ローカルパスなので S3 の設定（`OagLoader.prepare_source` の S3 分岐）は通らない。`install_extensions` が `OagLoader` にキーワードで渡ることは、`OagLoader` をモックに差し替えて確認する（拡張の実際のインストールは `oag-loader.md` の範囲）。
+- `main` の `install_extensions` の既定値（環境変数 `DUCKDB_INSTALL_EXTENSIONS`・コマンドライン引数の優先）は、`monkeypatch` で環境変数を設定・削除し、`sys.argv` を差し替えて確認する。実行環境の環境変数に依存しないよう、各ケースの冒頭で `DUCKDB_INSTALL_EXTENSIONS` を削除する（冪等性）。
 - 期待値は設計 1-9 の規則（名前の優先順位、行政区画名の判定、`municipality` の扱い、別名の生成）から手計算する。
 - 検証する観点は、設計書の「例」に挙がっている既知の事例（成田、ジャカルタ、エリー郡、バンコク）を再現するデータで確認する。
 - 都市名が `municipality`（OurAirports）から決まる場合、その名前も都市の別名になる。`municipality` 由来の**別名の追加ルール**（全空港で一致したときだけ）を確認するケースでは、Wikidata の就航都市名を与えて都市名と切り離す。
@@ -980,7 +981,7 @@ Wikidata の取得に失敗したとき、何も書き出さずに終了コー�
 
 - 戻り値が `1`、出力先ディレクトリが作られないこと（何も書き出さない）
 
-## UT-REP-013 main: OAG の URI とリージョンの既定値
+## UT-REP-013 main: OAG の URI・リージョン・拡張の自動インストールの既定値
 
 - **ID**: UT-REP-013
 - **観点**: 条件分岐
@@ -989,13 +990,17 @@ Wikidata の取得に失敗したとき、何も書き出さずに終了コー�
 
 ### 概要
 
-`--oag-uri`・`--aws-region` の既定値が、環境変数 → サーバーと共通の既定値の順に決まり、コマンドライン引数が最優先であることを確認する（設計 2-4 `DEFAULT_OAG_PARQUET_URI`・`DEFAULT_AWS_REGION`）。
+`--oag-uri`・`--aws-region` の既定値が、環境変数 → サーバーと共通の既定値の順に決まり、コマンドライン引数が最優先であることを確認する（設計 2-4 `DEFAULT_OAG_PARQUET_URI`・`DEFAULT_AWS_REGION`）。あわせて、開発時だけ DuckDB 拡張を自動インストールする `install_extensions` が、既定 `False`、環境変数 `DUCKDB_INSTALL_EXTENSIONS`、`--install-extensions` / `--no-install-extensions` の順に決まり（引数 → 環境変数 → `False`）、`extract_oag_codes` にキーワード引数で渡ることを確認する（設計 5-1、6-2「拡張の入手」）。
 
 ### 前提条件
 
-- UT-REP-010 と同じモック
+- UT-REP-010 と同じモック。`extract_oag_codes` の呼び出し（位置引数とキーワード引数）を記録する
+- 各ケースの冒頭で環境変数 `DUCKDB_INSTALL_EXTENSIONS`・`OAG_PARQUET_URI`・`AWS_REGION` を削除してから、ケースの環境変数を `monkeypatch.setenv` で設定する
+- `capsys`（メッセージの確認用）
 
 ### 入力
+
+OAG の URI・リージョン（ケース a〜c）
 
 | ケース | 環境変数 | コマンドライン |
 |---|---|---|
@@ -1003,9 +1008,26 @@ Wikidata の取得に失敗したとき、何も書き出さずに終了コー�
 | b | `OAG_PARQUET_URI=/e/oag.parquet`、`AWS_REGION=us-east-1` | なし |
 | c | 上と同じ | `--oag-uri /c/oag.parquet --aws-region eu-west-1` |
 
+拡張の自動インストール（ケース d〜k。OAG の URI・リージョンは既定のまま）
+
+| ケース | 環境変数 `DUCKDB_INSTALL_EXTENSIONS` | コマンドライン | 期待する `install_extensions` |
+|---|---|---|---|
+| d | なし | なし | `False`（既定） |
+| e | `true` | なし | `True` |
+| f | なし | `--install-extensions` | `True` |
+| g | `true` | `--no-install-extensions` | `False`（引数が環境変数より優先） |
+| h | `false` | `--install-extensions` | `True`（引数が環境変数より優先） |
+| i | `maybe`（不正値） | `--no-install-extensions` | `False`（環境変数が不正でも引数があれば終了しない） |
+| j | `maybe`（不正値） | `--install-extensions` | `True`（同上） |
+| k | `maybe`（不正値） | なし | 終了する（下記） |
+
+- 環境変数の真偽値の表記（`true` / `1` / `yes` が真、`false` / `0` が偽）は `Settings` と同じ解釈であること。追加で `1` → `True`、`0` → `False` を e・d の変形として確認する
+
 ### 期待結果
 
-- `extract_oag_codes` の引数が順に `("s3://wikivoyage-bucket/pages/oag-export/data", "ap-northeast-1")`、`("/e/oag.parquet", "us-east-1")`、`("/c/oag.parquet", "eu-west-1")`
+- a〜c: `extract_oag_codes` の位置引数が順に `("s3://wikivoyage-bucket/pages/oag-export/data", "ap-northeast-1")`、`("/e/oag.parquet", "us-east-1")`、`("/c/oag.parquet", "eu-west-1")`
+- d〜j: `extract_oag_codes` が、位置引数 2 つ（URI・リージョン）に加えて、**キーワード引数** `install_extensions=<上表の値>` で 1 回呼ばれること（`call.kwargs["install_extensions"]` で確認。位置引数では渡されない）。a〜c も `install_extensions=False` で呼ばれること
+- k: `SystemExit` が発生し、メッセージに `DUCKDB_INSTALL_EXTENSIONS must be a boolean` が含まれること。`extract_oag_codes`・`fetch_ourairports`・`fetch_wikidata` は呼ばれず、出力先に何も書き出されないこと
 
 ## UT-REP-014 print_report
 
@@ -1544,6 +1566,7 @@ OAG の Parquet（ローカル）から、空港ごとに「出現回数が最�
   - `LHR`: `OagAirport("LHR", "LON", "GB", 1)`
   - `NRT`: `OagAirport("NRT", "TYO", "JP", 3)`（`TYO` が 2 回、`NRT` が 1 回のため `TYO`）
 - 外部通信が発生しないこと（ローカルパス）
+- `install_extensions` を省略しても（既定 `False`）同じ結果になること（ローカルパスでは拡張を使わない）
 
 ## UT-ORC-002 取得の失敗と一時ディレクトリ
 
@@ -1572,12 +1595,46 @@ OAG ファイルがないとき `DataLoadError` が伝わること、および�
 - (a) `DataLoadError`（`OAG file not found`）
 - (a)(b) どちらも実行後に、設定した一時ディレクトリの中に `flight-time-mcp-b01-` で始まるディレクトリが作られていないこと（Python 側で一時ディレクトリを作らない）
 
+## UT-ORC-003 install_extensions が OagLoader にキーワードで渡る（2026-12-13 追加）
+
+- **ID**: UT-ORC-003
+- **観点**: 組み合わせ
+- **実行手段**: pytest
+- **理由**: -
+
+### 概要
+
+`extract_oag_codes(uri, region, *, install_extensions=False)` が、`OagLoader(region, install_extensions=<値>)` をキーワード引数で生成して使うことを確認する。`install_extensions` 自体がキーワード専用であることも確認する（設計 2-3、6-2「拡張の入手」）。拡張の実際のインストールは `oag-loader.md`（UT-OAG-063〜066）の範囲で、ここでは引数の受け渡しだけを見る。
+
+### 前提条件
+
+- `flight_time_mcp.data.oag.OagLoader`（`oag_codes.py` が参照している名前）をモックに差し替える。`extract_location_codes` は空の結果（`airport_city_pairs=[]`、`departure_counts={}`）を返し、`prepare_source` は入力の URI をそのまま返す
+- `DataStore().loading_cursor()` は実物を使う（外部通信なし）
+
+### 入力
+
+| ケース | 呼び出し |
+|---|---|
+| a | `extract_oag_codes("s3://b/k", "us-east-1")` |
+| b | `extract_oag_codes("s3://b/k", "us-east-1", install_extensions=True)` |
+| c | `extract_oag_codes("s3://b/k", "us-east-1", install_extensions=False)` |
+| d | `extract_oag_codes("s3://b/k", "us-east-1", True)`（位置引数） |
+
+### 期待結果
+
+- a: `OagLoader` が 1 回、`("us-east-1", install_extensions=False)` で生成されること（既定は無効）
+- b: `OagLoader` が 1 回、`("us-east-1", install_extensions=True)` で生成されること
+- c: a と同じ（`install_extensions=False`）
+- a〜c で `install_extensions` がキーワード引数として渡されること（`call_args.kwargs["install_extensions"]`）。`prepare_source` が URI `"s3://b/k"` で呼ばれ、その戻り値が `extract_location_codes` の読み込み元に渡されること
+- d: `TypeError` が発生し、`OagLoader` が生成されないこと
+
 ## 4. 対象外・持ち越し
 
 | 項目 | 扱い |
 |---|---|
 | 本物の OurAirports・Wikidata・OAG（S3）への接続と、取得結果の品質 | 外部サービスのため単体では行わない。`uv run python scripts/build_locations.py` を実行して出力 CSV を目視確認する（手動の運用手順） |
 | DuckDB 内部の一時領域（スピルファイル等）が作られないこと | `tempfile` を通らず Python からは観測できないため、UT-ORC-002 の対象外 |
+| 拡張（httpfs・aws）の実際のインストール・読み込み | 外部ネットワークが必要なため単体では確認しない。`OagLoader` の SQL の順序・ログは `oag-loader.md`（UT-OAG-062〜067）、引数の受け渡しは UT-REP-013・UT-ORC-003 で確認する |
 | 本物の地点マスタ（`data/locations/*.csv`）の内容 | 総合テスト（利用シーン）で確認する |
 | `manual_aliases.csv`（実データ）の内容の妥当性 | 作成時のレビューで確認する |
 | SPARQL クエリ文そのものの構文 | 本物の Wikidata でしか検証できないため、手動実行の確認とする |
