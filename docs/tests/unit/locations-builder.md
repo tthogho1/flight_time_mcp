@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 作成日 | 2026-12-02 |
-| 更新日 | 2026-12-13（OAG の S3 取得を DuckDB httpfs による直接読み込みに変更したことに伴い、UT-ORC-002 を「Python 側で一時ディレクトリを作らない」確認に変更。`print_report` の表示を英語にしたことに伴い、UT-REP-014 の期待する文言を変更。開発時だけ DuckDB 拡張を自動インストールする `install_extensions`（`--install-extensions` / `--no-install-extensions` / `DUCKDB_INSTALL_EXTENSIONS`）に伴い、UT-REP-013 を拡張し UT-ORC-003 を追加） |
+| 更新日 | 2026-12-13（OAG の場所の必須化（既定値の廃止）に伴い、UT-REP-013 を更新（a の期待値をダミー URI に、l・m を追加）。OAG の S3 取得を DuckDB httpfs による直接読み込みに変更したことに伴い、UT-ORC-002 を「Python 側で一時ディレクトリを作らない」確認に変更。`print_report` の表示を英語にしたことに伴い、UT-REP-014 の期待する文言を変更。開発時だけ DuckDB 拡張を自動インストールする `install_extensions`（`--install-extensions` / `--no-install-extensions` / `DUCKDB_INSTALL_EXTENSIONS`）に伴い、UT-REP-013 を拡張し UT-ORC-003 を追加） |
 | 入力資料 | `docs/specs/detailed-design.md` 0.3（1-9 地点マスタ作成（アクティビティ図・行政区画名の判定表）、2-3 地点マスタ作成のクラス・関数（`extract_oag_codes`）、2-4 共通化、5-1 環境変数 `DUCKDB_INSTALL_EXTENSIONS`、6-2 Amazon S3（拡張の入手）、6-5 OurAirports、6-6 Wikidata、9-1 地点マスタの都市名・書き出し） |
 | 対象 | `scripts/locations_builder/merge.py`（`build_master`・`read_manual_aliases`・`write_master`）、`http.py`（`with_retry`・`_retry_after_seconds`・`new_client`）、`ourairports.py`（`parse_ourairports`・`fetch_ourairports`）、`wikidata.py`（`parse_bindings`・`choose_items`・`fetch_wikidata`）、`oag_codes.py`（`extract_oag_codes(uri, region, *, install_extensions=False)`）、`scripts/build_locations.py`（`main`・`_env_flag`・`replace_master_files`・`print_report`） |
 | 実行手段 | すべて pytest（`tests/unit/test_locations_builder_*.py`。`scripts/` を `sys.path` に加える設定を `conftest.py` に置く） |
@@ -981,7 +981,7 @@ Wikidata の取得に失敗したとき、何も書き出さずに終了コー�
 
 - 戻り値が `1`、出力先ディレクトリが作られないこと（何も書き出さない）
 
-## UT-REP-013 main: OAG の URI・リージョン・拡張の自動インストールの既定値
+## UT-REP-013 main: OAG の URI・リージョン・拡張の自動インストールの既定値（2026-12-13 更新）
 
 - **ID**: UT-REP-013
 - **観点**: 条件分岐
@@ -990,25 +990,27 @@ Wikidata の取得に失敗したとき、何も書き出さずに終了コー�
 
 ### 概要
 
-`--oag-uri`・`--aws-region` の既定値が、環境変数 → サーバーと共通の既定値の順に決まり、コマンドライン引数が最優先であることを確認する（設計 2-4 `DEFAULT_OAG_PARQUET_URI`・`DEFAULT_AWS_REGION`）。あわせて、開発時だけ DuckDB 拡張を自動インストールする `install_extensions` が、既定 `False`、環境変数 `DUCKDB_INSTALL_EXTENSIONS`、`--install-extensions` / `--no-install-extensions` の順に決まり（引数 → 環境変数 → `False`）、`extract_oag_codes` にキーワード引数で渡ることを確認する（設計 5-1、6-2「拡張の入手」）。
+`--oag-uri` は、コマンドライン引数 → 環境変数 `OAG_PARQUET_URI` の順に決まり、既定値はないこと（どちらもない・空文字なら終了コード 2 で終了）、`--aws-region` は引数 → 環境変数 → 既定値 `DEFAULT_AWS_REGION` の順に決まることを確認する（設計 2-4）。あわせて、開発時だけ DuckDB 拡張を自動インストールする `install_extensions` が、既定 `False`、環境変数 `DUCKDB_INSTALL_EXTENSIONS`、`--install-extensions` / `--no-install-extensions` の順に決まり（引数 → 環境変数 → `False`）、`extract_oag_codes` にキーワード引数で渡ることを確認する（設計 5-1、6-2「拡張の入手」）。
 
 ### 前提条件
 
 - UT-REP-010 と同じモック。`extract_oag_codes` の呼び出し（位置引数とキーワード引数）を記録する
-- 各ケースの冒頭で環境変数 `DUCKDB_INSTALL_EXTENSIONS`・`OAG_PARQUET_URI`・`AWS_REGION` を削除してから、ケースの環境変数を `monkeypatch.setenv` で設定する
+- 各ケースの冒頭で環境変数 `DUCKDB_INSTALL_EXTENSIONS`・`AWS_REGION` を削除し、`OAG_PARQUET_URI` にはダミー `s3://example-bucket/oag/data.parquet` を設定する（必須のため。a・d〜k はこの値を使う）。ケースごとの環境変数は `monkeypatch.setenv` で設定・上書きし、l・m は `OAG_PARQUET_URI` を削除または空文字にする
 - `capsys`（メッセージの確認用）
 
 ### 入力
 
-OAG の URI・リージョン（ケース a〜c）
+OAG の URI・リージョン（ケース a〜c）。`--oag-uri` の未指定・空は l、引数だけの指定は m
 
 | ケース | 環境変数 | コマンドライン |
 |---|---|---|
-| a | なし | なし |
+| a | `OAG_PARQUET_URI=s3://example-bucket/oag/data.parquet`（`AWS_REGION` なし） | なし |
 | b | `OAG_PARQUET_URI=/e/oag.parquet`、`AWS_REGION=us-east-1` | なし |
 | c | 上と同じ | `--oag-uri /c/oag.parquet --aws-region eu-west-1` |
+| l | `OAG_PARQUET_URI` が (1) 未設定、(2) 空文字 | なし（`--oag-uri` なし） |
+| m | `OAG_PARQUET_URI` なし | `--oag-uri /c/oag.parquet` |
 
-拡張の自動インストール（ケース d〜k。OAG の URI・リージョンは既定のまま）
+拡張の自動インストール（ケース d〜k。OAG の URI は環境変数のダミー、リージョンは既定のまま）
 
 | ケース | 環境変数 `DUCKDB_INSTALL_EXTENSIONS` | コマンドライン | 期待する `install_extensions` |
 |---|---|---|---|
@@ -1025,9 +1027,11 @@ OAG の URI・リージョン（ケース a〜c）
 
 ### 期待結果
 
-- a〜c: `extract_oag_codes` の位置引数が順に `("s3://wikivoyage-bucket/pages/oag-export/data", "ap-northeast-1")`、`("/e/oag.parquet", "us-east-1")`、`("/c/oag.parquet", "eu-west-1")`
+- a〜c: `extract_oag_codes` の位置引数が順に `("s3://example-bucket/oag/data.parquet", "ap-northeast-1")`、`("/e/oag.parquet", "us-east-1")`、`("/c/oag.parquet", "eu-west-1")`
 - d〜j: `extract_oag_codes` が、位置引数 2 つ（URI・リージョン）に加えて、**キーワード引数** `install_extensions=<上表の値>` で 1 回呼ばれること（`call.kwargs["install_extensions"]` で確認。位置引数では渡されない）。a〜c も `install_extensions=False` で呼ばれること
 - k: `SystemExit` が発生し、メッセージに `DUCKDB_INSTALL_EXTENSIONS must be a boolean` が含まれること。`extract_oag_codes`・`fetch_ourairports`・`fetch_wikidata` は呼ばれず、出力先に何も書き出されないこと
+- l: (1)(2) とも `SystemExit` が発生し、終了コード（`code`）が `2`、標準エラー出力（`capsys` の `err`）に `--oag-uri or set OAG_PARQUET_URI` が含まれること。`extract_oag_codes` は呼ばれないこと（既定値の S3 に取りにいかない）
+- m: 環境変数がなくても `--oag-uri` だけで `main()` が `0` を返し、`extract_oag_codes` の第 1 位置引数が `/c/oag.parquet` であること
 
 ## UT-REP-014 print_report
 

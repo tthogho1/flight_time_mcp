@@ -467,7 +467,7 @@ graph TB
 
 #### B-01: 地点マスタ作成
 
-**実行方法**: 開発 PC で `uv run python scripts/build_locations.py` を実行する。AWS の認証情報（S3 の読み取り）とインターネット接続が必要。出力された CSV を確認してからリポジトリにコミットする。
+**実行方法**: 開発 PC で `uv run python scripts/build_locations.py --oag-uri s3://<oag-bucket>/<oag-key>` を実行する（`--oag-uri` を省くなら環境変数 `OAG_PARQUET_URI` が必須）。AWS の認証情報（S3 の読み取り）とインターネット接続が必要。出力された CSV を確認してからリポジトリにコミットする。
 
 **処理内容**
 
@@ -514,7 +514,7 @@ graph TB
 
 | ID | 名称 | 種別 | 置き場所 | フォーマット | 概要 |
 | --- | --- | --- | --- | --- | --- |
-| FILE-01 | OAG スケジュールデータ | 入力（読み取り専用） | `s3://wikivoyage-bucket/pages/oag-export/data` | Parquet（カラム名なし、53 列） | 便データの正本 |
+| FILE-01 | OAG スケジュールデータ | 入力（読み取り専用） | `s3://<oag-bucket>/<oag-key>`（環境変数 `OAG_PARQUET_URI` で必ず指定する。既定値はなく、リポジトリには書かない） | Parquet（カラム名なし、53 列） | 便データの正本 |
 | FILE-02 | 地点マスタ | B-01 が出力 / サーバーが入力 | `data/locations/{airports,cities,aliases}.csv`（リポジトリとイメージに同梱） | CSV（UTF-8、BOM なし、ヘッダー行あり、カンマ区切り） | 地点名検索用 |
 | FILE-03 | 手作業の別名 | B-01 の入力 | `scripts/data/manual_aliases.csv` | CSV（同上） | 主要都市・空港の日本語名の補完と別名 |
 | FILE-04 | アプリケーションログ | 出力 | stdout → CloudWatch Logs | JSON Lines | アクセスログ・エラーログ |

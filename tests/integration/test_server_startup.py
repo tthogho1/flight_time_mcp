@@ -1,9 +1,10 @@
 """結合テスト: サーバー起動とデータ読み込み（docs/tests/integration/server-startup.md）。
 
-対象ケース: IT-START-001〜016
+対象ケース: IT-START-001〜018
 """
 
 import asyncio
+import json
 import os
 import shutil
 import signal
@@ -590,3 +591,99 @@ async def test_it_start_016_起動ログの内容(logs, monkeypatch, ds_oag_path
     assert isinstance(loaded[0]["elapsed_ms"], int)
 
     assert API_KEY not in logs.text
+
+
+# ---------------------------------------------------------------------------
+# IT-START-017〜018: OAG の場所の必須化
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("oag_uri", [None, ""], ids=["unset", "empty"])
+def test_it_start_017_OAGの場所が未設定なら起動しない(oag_uri, tmp_path, ds_loc_dir):
+    port = free_port()
+    env = server_env(
+        MCP_API_KEY=API_KEY,
+        OAG_PARQUET_URI=oag_uri,
+        LOCATIONS_DIR=str(ds_loc_dir),
+        PORT=str(port),
+    )
+    with ServerProcess(env, tmp_path) as server:
+        assert server.proc.wait(timeout=10) == 1
+
+        lines = server.stdout_lines()
+        events = [line for line in lines if line.get("event") == "config_error"]
+        assert len(events) == 1
+        assert events[0]["level"] == "CRITICAL"
+        fields = [problem["field"] for problem in events[0]["problems"]]
+        assert "oag_parquet_uri" in fields
+        assert "mcp_api_key" not in fields
+
+        assert not port_is_listening(port)
+        assert not [line for line in lines if line.get("event") in ("startup", "data_loaded")]
+        assert "Traceback" not in server.stderr
+        assert API_KEY not in server.stdout
+        assert API_KEY not in server.stderr
+
+
+def test_it_start_018_起動ログでOAGの場所を伏せる(tmp_path, ds_loc_dir):
+    bucket = "example-bucket"
+    key = "oag/data.parquet"
+    port = free_port()
+    home = tmp_path / "home"
+    home.mkdir()
+    env = server_env(
+        MCP_API_KEY=API_KEY,
+        OAG_PARQUET_URI=f"s3://{bucket}/{key}",
+        LOCATIONS_DIR=str(ds_loc_dir),
+        PORT=str(port),
+        HOME=str(home),
+        AWS_CONFIG_FILE=str(tmp_path / "no-such-aws-config"),
+        AWS_SHARED_CREDENTIALS_FILE=str(tmp_path / "no-such-aws-credentials"),
+        AWS_EC2_METADATA_DISABLED="true",
+    )
+    with ServerProcess(env, tmp_path) as server:
+        # startup 行が出るまで最大 10 秒（0.1 秒間隔）。読み込みの完了は待たない
+        deadline = time.monotonic() + 10.0
+        startup: list[dict] = []
+        while time.monotonic() < deadline:
+            startup = _startup_lines(server)
+            if startup:
+                break
+            time.sleep(0.1)
+        assert startup, f"startup log not found within 10s\n{server.stdout}\n{server.stderr}"
+
+        server.terminate()
+        lines = server.stdout_lines()
+        stderr = server.stderr
+
+    startup = [line for line in lines if line.get("event") == "startup"]
+    assert len(startup) == 1
+    assert startup[0]["level"] == "INFO"
+    assert startup[0]["settings"]["oag_parquet_uri"] == "s3://***"
+    startup_text = json.dumps(startup[0], ensure_ascii=False)
+    assert bucket not in startup_text
+    assert key not in startup_text
+    assert API_KEY not in startup_text
+
+    # data_load_failed 以外のすべてのログ行と標準エラーにも出ない
+    for line in lines:
+        if line.get("event") == "data_load_failed":
+            continue
+        text = json.dumps(line, ensure_ascii=False)
+        assert bucket not in text
+        assert key not in text
+    assert bucket not in stderr
+    assert key not in stderr
+
+
+def _startup_lines(server: ServerProcess) -> list[dict]:
+    """書き込み途中の行（JSON として不完全）を除いて startup 行を取り出す。"""
+    found = []
+    for raw in server.stdout.splitlines():
+        try:
+            line = json.loads(raw)
+        except ValueError:
+            continue
+        if line.get("event") == "startup":
+            found.append(line)
+    return found

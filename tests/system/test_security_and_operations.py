@@ -622,3 +622,38 @@ async def test_st_ops_021_mcpへのGETは405(real_server):
     assert anonymous.status_code == 401
     assert "JL41" not in anonymous.text
     assert not re.search(r"candidates|flights", anonymous.text)
+
+
+# ---------------------------------------------------------------------------
+# データの場所の必須化（4-0 データ, 5-1-3）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("uri", [None, ""], ids=["unset", "empty"])
+def test_st_ops_022_データの場所を設定しないと起動せず設定エラーが記録される(uri, tmp_path, small_loc_dir):
+    """4-0 / 5-1-3。OAG_PARQUET_URI 未設定・空のどちらでも、読み込みを始めずコード 1 で終了する。"""
+    key = "ops022-0123456789-abcdefghijklmnop"
+    assert len(key) >= 32
+    port = free_port()
+    env = server_env(
+        MCP_API_KEY=key,
+        OAG_PARQUET_URI=uri,
+        LOCATIONS_DIR=str(small_loc_dir),
+        PORT=str(port),
+    )
+    with ServerProcess(env, tmp_path) as server:
+        # 手順 2: 最大 10 秒で終了する（異常終了コード 1）
+        assert server.proc.wait(timeout=10) == 1
+
+        # 手順 3: ログを確認する
+        lines = server.stdout_lines()
+        errors = [x for x in lines if x.get("event") == "config_error"]
+        assert len(errors) == 1
+        assert errors[0]["level"] == "CRITICAL"
+        fields = [str(problem.get("field", "")).lower() for problem in errors[0]["problems"]]
+        assert any("oag_parquet_uri" in f for f in fields)
+        assert not any("mcp_api_key" in f for f in fields)
+        assert not [x for x in lines if x.get("event") in ("startup", "data_loaded")]
+        assert not port_is_listening(port)
+        assert key not in server.stdout
+        assert key not in server.stderr

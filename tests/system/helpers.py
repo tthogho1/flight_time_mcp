@@ -15,12 +15,15 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx2
+import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from tests.integration.helpers import ServerProcess, ToolResult, free_port, server_env
 
 AWS_ENV = {key: value for key, value in os.environ.items() if key.startswith("AWS_")}
+# 実データの場所（必須の設定で、リポジトリには書かない）。-m aws で実行するときに設定する
+REAL_OAG_URI = os.environ.get("OAG_PARQUET_URI", "")
 
 DATA_DATE = "2023-01-05"
 FLIGHT_ROWS = 46444
@@ -101,10 +104,18 @@ def start_real_server(directory, extra_env: dict[str, str | None] | None = None)
 
     /health が 200 になるのを待たずに戻る。戻り値の 2 つ目は起動時刻（time.monotonic）。
     """
+    extra_env = extra_env or {}
+    if not REAL_OAG_URI and "OAG_PARQUET_URI" not in extra_env:
+        pytest.skip("set OAG_PARQUET_URI to the real OAG data (s3://<bucket>/<key>) to run the -m aws tests")
     api_key = secrets.token_urlsafe(36)  # 48 文字
     port = free_port()
-    overrides: dict[str, str | None] = {**AWS_ENV, "MCP_API_KEY": api_key, "PORT": str(port)}
-    overrides.update(extra_env or {})
+    overrides: dict[str, str | None] = {
+        **AWS_ENV,
+        "OAG_PARQUET_URI": REAL_OAG_URI,
+        "MCP_API_KEY": api_key,
+        "PORT": str(port),
+    }
+    overrides.update(extra_env)
     started = time.monotonic()
     process = ServerProcess(server_env(**overrides), directory)
     return RealServer(port=port, api_key=api_key, process=process, startup_seconds=0.0), started

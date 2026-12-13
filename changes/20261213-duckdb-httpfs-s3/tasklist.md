@@ -12,7 +12,7 @@
 - 基本設計（技術スタック: 「DuckDB（`httpfs` 拡張）」、6-5「S3 の Parquet を直接読める」）とは、この変更で一致する。変わるのは詳細設計の「boto3 でダウンロードしてから読む」という決定（6-2、決定事項表）
 
 事前確認（2026-12-13、ローカル、`duckdb 2.0.1`）: `CREATE SECRET (TYPE s3, PROVIDER credential_chain)` で
-`s3://wikivoyage-bucket/pages/oag-export/data` を直接読み、列数 53 と 109,179 行を確認した（約 0.2 秒）。
+実データ（`s3://<oag-bucket>/<oag-key>`）を直接読み、列数 53 と 109,179 行を確認した（約 0.2 秒）。
 
 ## 設計上の判断（承認対象）
 

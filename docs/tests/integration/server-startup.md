@@ -701,3 +701,96 @@ API キー未設定、または 32 文字未満のとき、サーバーが `conf
 - `data_loaded`（INFO）に、`flights` の件数（23）と地点マスタの件数、所要時間が含まれること
 - 起動時のログの `request_id` が `null` であること
 - API キーの文字列がどのログ行にも含まれないこと
+
+---
+
+## OAG の場所の必須化（2026-12-13 追加）
+
+対象: `changes/20261213-oag-uri-required/tasklist.md`。入力設計書: `docs/specs/basic-design.md` 5-1（FILE-01）、`docs/specs/detailed-design.md` 5-1（環境変数・`Settings` の検証）とログ（`config_error`、`startup`）、`docs/specs/requirements-definition.md` 4-0（データ）。実バケット名はどこにも書かない（例は `s3://example-bucket/oag/data.parquet`）。既存ケース（IT-START-001〜016）は変更しない。IT-START-016 などローカルパスで起動するケースでは、`startup` ログの `oag_parquet_uri` がローカルパスのまま出る（伏せない）ことをそのまま確認できる。
+
+| ID | 観点 | 実行手段 | 内容 |
+|---|---|---|---|
+| IT-START-017 | 設定値差異 | pytest | `OAG_PARQUET_URI` が未設定（または空文字）だと、CRITICAL `config_error`（`problems` の field が `oag_parquet_uri`）を出して終了コード 1 |
+| IT-START-018 | ログ・監査 | pytest | s3 URI を指定したとき、`startup` ログの `oag_parquet_uri` が `s3://***` で、バケット名がログに出ない |
+
+## IT-START-017 OAGの場所が未設定なら起動しない
+
+- **ID**: IT-START-017
+- **観点**: 設定値差異
+- **実行手段**: pytest
+- **理由**: -
+
+### 概要
+
+`OAG_PARQUET_URI` に既定値がなく必須であること（FILE-01）を、実際のプロセス起動で確認する。API キーが有効でも、場所が未設定または空文字なら、サーバーは読み込みを始めず `config_error` を出して終了コード 1 で終了する。
+
+### 前提条件
+
+- IT-START-013 と同じサブプロセス方式（`tests/integration/helpers.py` の `server_env` / `ServerProcess`、`python -m flight_time_mcp`）。ポートは `free_port()` で確保し、外部への通信はしない
+- `server_env` は実環境の変数を引き継がないため、`OAG_PARQUET_URI` は (a) では `None` を渡して未設定にする
+- 環境変数: `MCP_API_KEY` は有効な値（`test-api-key-0123456789-abcdefghij`、34 文字）、`LOCATIONS_DIR` は `tests/fixtures/locations/`、`PORT` は確保したポート。AWS_* は渡さない（読み込みに進まないため接続は発生しない）
+
+### 入力
+
+- (a) `OAG_PARQUET_URI` を設定しない
+- (b) `OAG_PARQUET_URI` を空文字（`""`）にする
+
+### 手順
+
+1. 各パターンでサブプロセスを起動する
+2. 終了を待つ（最大 10 秒）。終了コードと標準出力・標準エラーを取得する
+3. 標準出力を 1 行ずつ JSON として解析し、`event=config_error` の行を探す
+4. そのポートを待ち受けているか確認する
+
+### 期待結果
+
+- 両パターンとも終了コードが 1 であること（10 秒以内に自力で終了する）
+- 標準出力に `level=CRITICAL`、`event=config_error` の JSON が 1 行あり、`problems` の中に field が `oag_parquet_uri` の項目があること
+- `problems` には `mcp_api_key` の項目が含まれないこと（API キーは有効なため）
+- ポートを待ち受けないこと（`/health` に接続できない）。`event=startup` と `event=data_loaded` のログが出ていないこと（読み込みに進まない）
+- 生のトレースバックだけが出力される状態になっていないこと
+- ログと標準エラーに API キーの値が含まれないこと
+
+## IT-START-018 起動ログでOAGの場所を伏せる
+
+- **ID**: IT-START-018
+- **観点**: ログ・監査
+- **実行手段**: pytest
+- **理由**: -
+
+### 概要
+
+`OAG_PARQUET_URI` に s3 の URI を指定して起動したとき、起動ログ `startup` の設定値（`settings.oag_parquet_uri`）がスキームだけ残して `s3://***` に伏せられ、バケット名・キーがログに出ないことを確認する。`startup` はデータ読み込みより前に出るため、S3 に接続できず読み込みに失敗してもよい。
+
+### 前提条件
+
+- IT-START-013 と同じサブプロセス方式。ポートは `free_port()` で確保する
+- **速く決定的にする前提**:
+  - 疑似 S3（`FakeS3`）は使わない。`FakeS3.install` は同一プロセスで `OagLoader.prepare_source` を差し替える仕組みで、別プロセスのサーバーには効かないため。本ケースは読み込みの成否を検証しない
+  - AWS_* の認証情報は渡さない（`server_env` は引き継がない）。加えて `HOME` を `tmp_path` にし、`AWS_CONFIG_FILE` と `AWS_SHARED_CREDENTIALS_FILE` を `tmp_path` 配下の存在しないパスに、`AWS_EC2_METADATA_DISABLED=true` にして、手元の `~/.aws` や EC2 メタデータへ到達しないようにする
+  - テストは `startup` 行が標準出力に現れるまで（最大 10 秒、0.1 秒間隔）だけ待ち、その後すぐに SIGTERM で停止する（`ServerProcess.terminate`）。読み込み失敗（`data_load_failed`）や接続のタイムアウト（`http_timeout` 10 秒・リトライ 2 回）の完了は待たない。終了コードは判定しない
+- 環境変数: `MCP_API_KEY` は有効な値、`LOCATIONS_DIR` は `tests/fixtures/locations/`、`PORT` は確保したポート
+
+### 入力
+
+- `OAG_PARQUET_URI` = `s3://example-bucket/oag/data.parquet`
+
+### 手順
+
+1. サブプロセスを起動する
+2. 標準出力に `event=startup` の行が現れるまで待つ（最大 10 秒）
+3. 現れたら SIGTERM で停止し、停止後の標準出力・標準エラーを取得する
+4. 標準出力を 1 行ずつ JSON として解析し、`event=startup` の行を取り出す
+5. `startup` の行の全文と、`data_load_failed` 以外の全ログ行・標準エラーを、`example-bucket` と `oag/data.parquet` で検索する
+
+### 期待結果
+
+- `startup`（INFO）が 1 行あり、設定値の `oag_parquet_uri` が `s3://***` であること
+- `startup` の行の全文に `example-bucket` も `oag/data.parquet` も含まれないこと
+- `data_load_failed` 以外のすべてのログ行と標準エラーにも、`example-bucket` と `oag/data.parquet` が含まれないこと
+- `startup` の設定値に API キーが含まれないこと（IT-START-016 と同じ）
+- 10 秒以内に `startup` が得られること（S3 への接続待ちの影響を受けない）
+
+### 備考
+
+読み込み失敗時の `data_load_failed`（DataLoadError）のメッセージは、原因の特定のため URI をそのまま含める設計（詳細設計 ログの「出力しないもの」）。そのため手順 5 の検索から除外している。実バケット名・実キーはこのケースにも書かない。

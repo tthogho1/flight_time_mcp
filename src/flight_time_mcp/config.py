@@ -8,8 +8,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 MIN_API_KEY_LENGTH = 32
 
-# Defaults. The location master build script (scripts/build_locations.py) uses the same values
-DEFAULT_OAG_PARQUET_URI = "s3://wikivoyage-bucket/pages/oag-export/data"
+# Defaults. The location master build script (scripts/build_locations.py) uses the same values.
+# OAG_PARQUET_URI has no default on purpose: the data location is deployment-specific
 DEFAULT_AWS_REGION = "ap-northeast-1"
 DEFAULT_LOG_LEVEL = "INFO"
 LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
@@ -23,7 +23,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="", case_sensitive=False, extra="ignore")
 
     mcp_api_key: SecretStr = Field(description="API key for Bearer authentication (at least 32 characters)")
-    oag_parquet_uri: str = DEFAULT_OAG_PARQUET_URI
+    oag_parquet_uri: str = Field(
+        min_length=1, description="Location of the OAG Parquet: s3://<bucket>/<key> or a local path"
+    )
     aws_region: str = DEFAULT_AWS_REGION
     locations_dir: Path = Path("data/locations")
     host: str = "0.0.0.0"  # noqa: S104 inside the container it must accept traffic from the ALB
@@ -57,9 +59,9 @@ class Settings(BaseSettings):
         return upper
 
     def public_dict(self) -> dict[str, object]:
-        """Settings that are safe to log (everything except the API key)."""
+        """Settings that are safe to log: no API key, and the OAG location masked when it is a URL."""
         return {
-            "oag_parquet_uri": self.oag_parquet_uri,
+            "oag_parquet_uri": mask_uri(self.oag_parquet_uri),
             "aws_region": self.aws_region,
             "locations_dir": str(self.locations_dir),
             "host": self.host,
@@ -68,3 +70,12 @@ class Settings(BaseSettings):
             "duckdb_memory_limit": self.duckdb_memory_limit,
             "duckdb_install_extensions": self.duckdb_install_extensions,
         }
+
+
+def mask_uri(uri: str) -> str:
+    """Hide the bucket and key of a URL such as s3://bucket/key (-> s3://***) so logs don't carry them.
+
+    Local paths are returned unchanged (used in tests and local runs).
+    """
+    scheme, sep, _ = uri.partition("://")
+    return f"{scheme}://***" if sep else uri
