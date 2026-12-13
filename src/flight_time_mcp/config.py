@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     port: int = Field(default=8000, ge=1, le=65535)
     log_level: str = DEFAULT_LOG_LEVEL
     duckdb_memory_limit: str = "512MB"
+    # Development only: install the DuckDB httpfs/aws extensions if they are missing.
+    # Never set in production, where the image already has them (detailed design 6-2)
+    duckdb_install_extensions: bool = False
 
     @field_validator("mcp_api_key")
     @classmethod
@@ -63,4 +66,5 @@ class Settings(BaseSettings):
             "port": self.port,
             "log_level": self.log_level,
             "duckdb_memory_limit": self.duckdb_memory_limit,
+            "duckdb_install_extensions": self.duckdb_install_extensions,
         }

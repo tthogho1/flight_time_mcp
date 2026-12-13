@@ -299,9 +299,10 @@ def test_ut_loader_016_ready_の後に再実行する(main_settings):
         assert cur.execute("SELECT count(*) FROM flights").fetchone()[0] == 15
 
 
-def test_ut_loader_017_既定の_oagloader_にはリージョンが渡される(monkeypatch):
+@pytest.mark.parametrize("install", [False, True], ids=["a-default", "b-true"])
+def test_ut_loader_017_既定の_oagloader_にはリージョンとinstall_extensionsが渡される(monkeypatch, install):
     factory = MagicMock(name="OagLoader")
     monkeypatch.setattr("flight_time_mcp.data.loader.OagLoader", factory)
-    settings = make_test_settings(aws_region="us-east-1")
+    settings = make_test_settings(aws_region="us-east-1", duckdb_install_extensions=install)
     DataLoader(settings)
-    factory.assert_called_once_with("us-east-1")
+    factory.assert_called_once_with("us-east-1", install_extensions=install)

@@ -3,8 +3,8 @@
 | 項目 | 内容 |
 |---|---|
 | 作成日 | 2026-12-02 |
-| 更新日 | 2026-12-13（`AWS_REGION` の形式検証 UT-CFG-014 を追加、ライブラリロガーの一覧から boto3・botocore・s3transfer を削除（UT-LOG-023）） |
-| 入力資料 | `docs/specs/detailed-design.md` 0.3（1-1 起動、3-3 ログ設計（出力方式・リクエストトレーシング・ログレベル・項目・出力しないもの）、5-1 パラメータ一覧（環境変数）、5-2 ログのイベント種別、9-1 起動時のログ設定） |
+| 更新日 | 2026-12-13（`AWS_REGION` の形式検証 UT-CFG-014 を追加、ライブラリロガーの一覧から boto3・botocore・s3transfer を削除（UT-LOG-023）。開発時だけ DuckDB 拡張を自動インストールする環境変数 `DUCKDB_INSTALL_EXTENSIONS`（`duckdb_install_extensions`）に伴い、UT-CFG-001・007 を更新し UT-CFG-015 を追加） |
+| 入力資料 | `docs/specs/detailed-design.md` 0.3（1-1 起動、3-3 ログ設計（出力方式・リクエストトレーシング・ログレベル・項目・出力しないもの）、5-1 パラメータ一覧（環境変数。`DUCKDB_INSTALL_EXTENSIONS` を含む）、5-2 ログのイベント種別、9-1 起動時のログ設定） |
 | 対象 | `config.py` の `Settings`（検証・`public_dict`）と既定値の定数・`AWS_REGION_PATTERN`、`logging_setup.py` の `JsonFormatter`・`request_id_var`・`configure_logging` |
 | 実行手段 | すべて pytest（`tests/unit/test_config.py`、`tests/unit/test_logging_setup.py`） |
 
@@ -13,6 +13,7 @@
 - `Settings` は環境変数だけから読み込まれる（`.env` ファイルは読まない）。テストは `monkeypatch` で環境変数を**すべて消してから**必要なものだけ設定し、実行環境（開発者のシェルや CI）の影響を受けない（冪等性）。
 - API キーを含む設定値の扱い（`SecretStr`、`repr` で隠す、ログに出さない）は、セキュリティ要件（設計 3-3「出力しないもの」）として個別に確認する。
 - `AWS_REGION` は DuckDB の S3 シークレット作成に渡される値のため、形式を検証する（UT-CFG-014）。正常値と異常値の両方を確認し、SQL やホスト名として解釈されうる文字列が通らないことを確かめる。
+- `DUCKDB_INSTALL_EXTENSIONS`（`duckdb_install_extensions`）は開発時だけ DuckDB 拡張を自動インストールするための真偽値で、既定は `False`（本番では無効）。真偽値の各表記と不正値の拒否を確認する（UT-CFG-015）。
 - `JsonFormatter` は、`logging.LogRecord` を直接作って `format()` に渡すか、専用のロガーとハンドラーで確認する。時刻は `record.created` を固定して再現性を確保する。
 - `configure_logging` はルートロガーというグローバル状態を書き換えるため、各ケースの前後でルートロガーのハンドラー・レベルと、設定対象のライブラリロガーのレベルを保存・復元するフィクスチャを使う（テスト間の影響を避ける）。出力先 stdout は `capsys` で取得する。
 - 外部通信はない。
@@ -20,8 +21,8 @@
 ## 2. テストデータ方針
 
 - 有効な API キーの例: `"k" * 32`（32 文字）。実際の API キー・認証情報は使わない。
-- 環境変数は次の名前を扱う（設計 5-1）: `MCP_API_KEY`、`OAG_PARQUET_URI`、`AWS_REGION`、`LOCATIONS_DIR`、`HOST`、`PORT`、`LOG_LEVEL`、`DUCKDB_MEMORY_LIMIT`。
-- ヘルパー `clean_env`: 上記の環境変数をすべて削除する。`make_settings(**env)` は `clean_env` の後に `env` を設定し、`Settings()` を返す。
+- 環境変数は次の名前を扱う（設計 5-1）: `MCP_API_KEY`、`OAG_PARQUET_URI`、`AWS_REGION`、`LOCATIONS_DIR`、`HOST`、`PORT`、`LOG_LEVEL`、`DUCKDB_MEMORY_LIMIT`、`DUCKDB_INSTALL_EXTENSIONS`。
+- ヘルパー `clean_env`: 上記の環境変数をすべて削除する（`DUCKDB_INSTALL_EXTENSIONS` を含む）。`make_settings(**env)` は `clean_env` の後に `env` を設定し、`Settings()` を返す。
 - `.env` を使うケースでは `tmp_path` に `.env` を作り、`monkeypatch.chdir(tmp_path)` する。
 
 ## 3. テストケース一覧
@@ -51,6 +52,7 @@
 
 - `oag_parquet_uri == "s3://wikivoyage-bucket/pages/oag-export/data"`
 - `aws_region == "ap-northeast-1"`、`host == "0.0.0.0"`、`port == 8000`、`log_level == "INFO"`、`duckdb_memory_limit == "512MB"`
+- `duckdb_install_extensions is False`（`bool` 型。本番で拡張を自動インストールしない既定）
 - `mcp_api_key.get_secret_value() == "k" * 32`
 
 ### 備考
@@ -84,10 +86,11 @@
 | `PORT` | `9000` |
 | `LOG_LEVEL` | `DEBUG` |
 | `DUCKDB_MEMORY_LIMIT` | `256MB` |
+| `DUCKDB_INSTALL_EXTENSIONS` | `true` |
 
 ### 期待結果
 
-- `oag_parquet_uri == "/data/oag.parquet"`、`aws_region == "us-east-1"`、`locations_dir == Path("/data/locations")`（`Path` 型）、`host == "127.0.0.1"`、`port == 9000`（`int` 型）、`log_level == "DEBUG"`、`duckdb_memory_limit == "256MB"`
+- `oag_parquet_uri == "/data/oag.parquet"`、`aws_region == "us-east-1"`、`locations_dir == Path("/data/locations")`（`Path` 型）、`host == "127.0.0.1"`、`port == 9000`（`int` 型）、`log_level == "DEBUG"`、`duckdb_memory_limit == "256MB"`、`duckdb_install_extensions is True`（`bool` 型）
 
 ## UT-CFG-003 API キーの長さ（境界値）
 
@@ -199,7 +202,7 @@
 
 ### 概要
 
-起動ログ（`startup`）に出す設定値から API キーが除かれ、その他が揃っていることを確認する（設計 5-2 `startup`「API キーは除く」）。
+起動ログ（`startup`）に出す設定値から API キーが除かれ、その他が揃っていることを確認する（設計 5-2 `startup`「API キーは除く」）。開発時の拡張自動インストールが有効かどうかも起動ログから分かるよう、`duckdb_install_extensions` を含める。
 
 ### 前提条件
 
@@ -211,8 +214,9 @@
 
 ### 期待結果
 
-- キーの集合が `{oag_parquet_uri, aws_region, locations_dir, host, port, log_level, duckdb_memory_limit}` と完全一致し、`mcp_api_key` を含まないこと
-- `locations_dir` が文字列（`"/data/locations"`）、`port` が `9000`（整数）であること
+- キーの集合が `{oag_parquet_uri, aws_region, locations_dir, host, port, log_level, duckdb_memory_limit, duckdb_install_extensions}` と完全一致し、`mcp_api_key` を含まないこと
+- `locations_dir` が文字列（`"/data/locations"`）、`port` が `9000`（整数）、`duckdb_install_extensions` が `False`（真偽値）であること
+- `DUCKDB_INSTALL_EXTENSIONS=true` を加えた場合、`public_dict()["duckdb_install_extensions"] is True` であること
 - `json.dumps(settings.public_dict())` が例外なく成功し、出力に API キーの値が含まれないこと
 
 ## UT-CFG-008 PORT の範囲
@@ -413,6 +417,39 @@
 - 受け付ける場合、`Settings().aws_region` が入力と等しいこと
 - エラーの場合、`pydantic.ValidationError` が発生し、メッセージに `AWS_REGION must be an AWS region name` が含まれること
 - `AWS_REGION` を指定しない場合は既定値 `ap-northeast-1`（UT-CFG-001）で、この検証を通ること
+
+## UT-CFG-015 DUCKDB_INSTALL_EXTENSIONS の真偽値（2026-12-13 追加）
+
+- **ID**: UT-CFG-015
+- **観点**: 境界値
+- **実行手段**: pytest
+- **理由**: -
+
+### 概要
+
+`DUCKDB_INSTALL_EXTENSIONS`（`duckdb_install_extensions: bool`）が、未指定なら `False`（本番で INSTALL しない）、`true` / `1` / `yes` なら `True`、`false` / `0` なら `False` になり、真偽値として解釈できない値は `ValidationError` になることを確認する（設計 5-1、6-2「拡張の入手」。開発時だけ有効にする）。
+
+### 前提条件
+
+- `clean_env`（`DUCKDB_INSTALL_EXTENSIONS` を含むすべての環境変数を削除）と有効な `MCP_API_KEY`（`"k" * 32`）
+
+### 入力
+
+| DUCKDB_INSTALL_EXTENSIONS | 期待 |
+|---|---|
+| （未指定） | `False`（既定値） |
+| `true` | `True` |
+| `1` | `True` |
+| `yes` | `True` |
+| `false` | `False` |
+| `0` | `False` |
+| `maybe` | エラー（真偽値として解釈できない） |
+
+### 期待結果
+
+- 受け付ける場合、`Settings().duckdb_install_extensions` が上表のとおりの `bool`（`True` / `False`。文字列ではない）であること
+- エラーの場合、`pydantic.ValidationError` が発生し、エラーの対象に `duckdb_install_extensions` が含まれること
+- 環境変数名は大文字小文字を区別せず（UT-CFG-010）、`duckdb_install_extensions=true`（小文字）でも `True` になること
 
 ### 3-2. JsonFormatter / request_id_var
 
@@ -769,3 +806,4 @@ MCP SDK・HTTP クライアントなどのライブラリのログが INFO 以�
 | `tool_call` / `tool_error` ログの内容 | `server-tool-runtime.md` |
 | CloudWatch のメトリクスフィルター（`$.level = "ERROR"`）との整合 | インフラ（Terraform）の確認 |
 | AWS の認証情報がログに出ないこと | 項目名による除外のみ。ログ呼び出し箇所のレビュー（コードレビュー）で確認する |
+| `duckdb_extension_installed` ログの出力と拡張の自動インストールの動作 | `oag-loader.md`（UT-OAG-062〜067）で確認する |

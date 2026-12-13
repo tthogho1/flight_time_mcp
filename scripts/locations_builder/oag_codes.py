@@ -17,10 +17,12 @@ class OagAirport:
     departure_flight_count: int
 
 
-def extract_oag_codes(oag_uri: str, aws_region: str) -> dict[str, OagAirport]:
+def extract_oag_codes(
+    oag_uri: str, aws_region: str, *, install_extensions: bool = False
+) -> dict[str, OagAirport]:
     """Airport code -> city code, country, departures. If several pairs exist, use the most frequent."""
     store = DataStore()
-    loader = OagLoader(aws_region)
+    loader = OagLoader(aws_region, install_extensions=install_extensions)
     with store.loading_cursor() as cur:
         codes = loader.extract_location_codes(cur, loader.prepare_source(cur, oag_uri))
 

@@ -24,7 +24,9 @@ class DataLoader:
         master: LocationMasterLoader | None = None,
     ) -> None:
         self._settings = settings
-        self._oag = oag or OagLoader(settings.aws_region)
+        self._oag = oag or OagLoader(
+            settings.aws_region, install_extensions=settings.duckdb_install_extensions
+        )
         self._master = master or LocationMasterLoader()
 
     def run(self, store: DataStore) -> LoadStats:

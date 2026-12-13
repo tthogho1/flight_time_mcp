@@ -346,7 +346,10 @@ classDiagram
     +run(store: DataStore) LoadStats
   }
   class OagLoader {
+    -aws_region: str
+    -install_extensions: bool
     +prepare_source(cur, uri: str) str
+    -_load_extensions(cur) void
     +load_flights(cur, source: str) FlightsBuildStats
     +extract_location_codes(cur, source: str) OagLocationCodes
     -_load_raw(cur, source: str) void
@@ -535,7 +538,7 @@ classDiagram
 | `make_health_endpoint()` | `health.py` | `/health` のハンドラーを作る（`DataStore.snapshot()` を読む） | `DataStore` |
 | `DataStore`, `StoreState`, `StoreSnapshot` | `data/store.py` | DuckDB 接続の保持、状態管理（状態・日付・件数を `StoreSnapshot` として 1 回の代入で入れ替える）、カーソルの払い出し | duckdb |
 | `DataLoader`, `LoadStats` | `data/loader.py` | 起動時の読み込みの全体制御 | `OagLoader`, `LocationMasterLoader` |
-| `OagLoader` | `data/oag.py` | `prepare_source` で読み込み元を準備する（`s3://` なら httpfs・aws 拡張の LOAD、タイムアウト設定、S3 シークレットの作成。ローカルパスなら存在確認）。`load_flights`（起動時: 読み込み → 変換 → 生データ削除 → 索引）と `extract_location_codes`（B-01 用）に処理順を閉じ込める | duckdb（httpfs・aws 拡張）, `sql.py` |
+| `OagLoader` | `data/oag.py` | `prepare_source` で読み込み元を準備する（`s3://` なら httpfs・aws 拡張の LOAD、タイムアウト設定、S3 シークレットの作成。ローカルパスなら存在確認）。キーワード専用引数 `install_extensions`（既定 `False`、開発専用）が `True` なら、`_load_extensions` で読み込めない拡張を明示的に `INSTALL` してから `LOAD` し直す（6-2）。`load_flights`（起動時: 読み込み → 変換 → 生データ削除 → 索引）と `extract_location_codes`（B-01 用）に処理順を閉じ込める | duckdb（httpfs・aws 拡張）, `sql.py` |
 | `OAG_COLUMNS` | `data/oag_schema.py` | OAG の 53 列の名前（`read_s3_parquet.py` から移す） | — |
 | `LocationMasterLoader` | `data/master.py` | 地点マスタ CSV の読み込み | `sql.py` |
 | SQL 定数 | `data/sql.py` | DDL と検索 SQL（4 章）。SQL はここだけに書く | — |
@@ -557,7 +560,7 @@ classDiagram
 | `main()` | `scripts/build_locations.py` | B-01 の全体制御 |
 | `fetch_ourairports()` | `scripts/locations_builder/ourairports.py` | OurAirports CSV の取得 |
 | `fetch_wikidata()` | `scripts/locations_builder/wikidata.py` | SPARQL の実行（6-5） |
-| `extract_oag_codes()` | `scripts/locations_builder/oag_codes.py` | OAG から空港・都市・国・便数を抽出（`flight_time_mcp.data.oag` を再利用） |
+| `extract_oag_codes()` | `scripts/locations_builder/oag_codes.py` | OAG から空港・都市・国・便数を抽出（`flight_time_mcp.data.oag` を再利用）。キーワード専用引数 `install_extensions` を `OagLoader` に渡す。`main()` は `--install-extensions` / `--no-install-extensions` で指定し、指定がなければ環境変数 `DUCKDB_INSTALL_EXTENSIONS` を `Settings` と同じ規則（pydantic の真偽値）で読む |
 | `build_master()` | `scripts/locations_builder/merge.py` | 名前の決定、手作業の別名の適用、別名の生成 |
 | `with_retry()` | `scripts/locations_builder/http.py` | リトライ付きの HTTP 取得 |
 
@@ -1191,6 +1194,7 @@ DuckDB の ART 索引は等価条件の絞り込みに使われる。データ�
 | `PORT` | 待ち受けポート | `8000` | | — |
 | `LOG_LEVEL` | ログレベル | `INFO` | | タスク定義 |
 | `DUCKDB_MEMORY_LIMIT` | DuckDB のメモリ上限 | `512MB` | | — |
+| `DUCKDB_INSTALL_EXTENSIONS` | **開発専用**。`true` なら、httpfs・aws 拡張が読み込めないときに明示的に `INSTALL` してから読み込む（6-2）。値は真偽値（`true` / `false` / `1` / `0` など。不正な値は設定エラー） | `false` | | 設定しない（イメージに拡張が入っている） |
 
 `Settings` の検証: `MCP_API_KEY` が 32 文字未満なら CRITICAL `config_error` で終了する。
 
@@ -1269,6 +1273,7 @@ DuckDB の ART 索引は等価条件の絞り込みに使われる。データ�
 | `startup` | INFO | 起動時（設定値。API キーは除く） |
 | `data_loaded` | INFO | 読み込み完了（各テーブルの件数、所要時間） |
 | `rows_dropped` | WARNING | 変換で不正な行を落とした |
+| `duckdb_extension_installed` | WARNING | 開発時（`DUCKDB_INSTALL_EXTENSIONS=true`）に、見つからない DuckDB 拡張をインストールした（`extension` に拡張名） |
 | `master_mismatch` | WARNING | `flights` のコードが地点マスタにない |
 | `data_load_failed` | CRITICAL | 読み込み失敗 |
 | `config_error` | CRITICAL | 設定不正 |
@@ -1333,7 +1338,7 @@ DuckDB の ART 索引は等価条件の絞り込みに使われる。データ�
 | 操作 | 起動時のみ。DuckDB の `httpfs` 拡張が `read_parquet('s3://...')` で直接読む（`HeadObject` 相当の HEAD と、Range 付きの `GetObject`）。ファイルにはダウンロードしない。IAM は `s3:GetObject` だけで足りる |
 | プロトコル・形式 | HTTPS（VPC ゲートウェイエンドポイント経由）、Parquet |
 | 認証 | `CREATE SECRET (TYPE s3, PROVIDER credential_chain, REGION $region)`（`aws` 拡張）。ECS ではタスクロール、ローカルでは `AWS_PROFILE` や環境変数。リージョンは `AWS_REGION`（形式を `Settings` で検証し、SQL にはパラメータで渡す） |
-| 拡張の入手 | `httpfs`・`aws` 拡張はイメージのビルド時にインストールする（8-4）。実行時は `SET autoinstall_known_extensions = false` にして `LOAD` だけ行い、ネットワークから拡張を取得しない。読み込めなければ `DataLoadError` |
+| 拡張の入手 | `httpfs`・`aws` 拡張はイメージのビルド時にインストールする（8-4）。実行時は `SET autoinstall_known_extensions = false` にして `LOAD` だけ行い、ネットワークから拡張を取得しない。読み込めなければ `DataLoadError`。**開発時だけ**、`DUCKDB_INSTALL_EXTENSIONS=true` なら読み込めない拡張を明示的に `INSTALL`（DuckDB 公式リポジトリ、署名検証あり）してから `LOAD` し直し、WARNING `duckdb_extension_installed` を出す。`INSTALL` の失敗は `DataLoadError`。インストール先は `~/.duckdb/extensions` なので、2 回目以降の起動ではダウンロードしない。本番では設定しない |
 | エラー | `http_timeout` 10 秒、`http_retries` 2 回（初回＋再試行 2 回）。S3 が応答しなくても 1 リクエストあたり約 30 秒で失敗し、起動 60 秒以内の要件（5-2-2）の範囲で止まる。403 / 404 / タイムアウトなどは `DataLoadError` → プロセス終了 → ECS が再起動 |
 
 boto3 でダウンロードせず httpfs で直接読む理由: 基本設計（技術スタック・6-5）どおり DuckDB だけで S3 を読め、一時ファイルと boto3 への依存が要らない。旧方式で懸念した「実行時の拡張ダウンロード」はビルド時のインストールで、「タスクロールの認証」は `credential_chain` で解消する。
@@ -1561,4 +1566,5 @@ CMD ["python", "-m", "flight_time_mcp"]
 | 起動時のログ設定 | `Settings` を読む前は既定の `INFO` で設定し、環境変数 `LOG_LEVEL` は読まない | 不正な `LOG_LEVEL` でスタックトレースのまま落ちるのを防ぐ（コードレビュー・正確性） |
 | S3 のタイムアウト・読み込みスレッド | タイムアウトを付け（httpfs への変更後は `http_timeout` 10 秒・`http_retries` 2 回。コードレビュー・パフォーマンス）、シャットダウン時は読み込みスレッドを待たない（`abandon_on_cancel=True`） | 起動 60 秒以内の要件、シャットダウンの妨げ（コードレビュー・パフォーマンス） |
 | 構造の整理 | `services/resolution.py`（`resolve_route`）、`LocationResolver.search_locations`、`ResultBase.result_count()`、`StoreSnapshot`、`OagLoader.load_flights` / `extract_location_codes`、ツール名の定数 | 重複と暗黙の前提をなくす（コードレビュー・保守性） |
+| 開発時の拡張インストール | 環境変数 `DUCKDB_INSTALL_EXTENSIONS=true` のときだけ、読み込めない httpfs・aws 拡張を明示的にインストールする（6-2）。既定は無効で、本番では設定しない（2026-12-13、`changes/20261213-duckdb-dev-extension-install/`） | ローカル開発で手作業の `INSTALL` をなくす。実行時に拡張をダウンロードしないという本番の方針は変えない |
 | 認証失敗のレート制限 | アプリでは対応せず、CloudFront の AWS WAF（レートベースのルール）で対応する。次の機能（Terraform）のタスク（基本設計 BD-Q04） | アプリで持つより、入口でまとめて止めるほうが効果的（コードレビュー・セキュリティ） |

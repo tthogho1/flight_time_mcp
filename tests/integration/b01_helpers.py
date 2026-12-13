@@ -216,7 +216,9 @@ class B01Runner:
         world.install(self._monkeypatch)
         if oag_airports is not None:
             fixed = oag_airports
-            self._monkeypatch.setattr(build_locations, "extract_oag_codes", lambda _uri, _region: fixed)
+            self._monkeypatch.setattr(
+                build_locations, "extract_oag_codes", lambda _uri, _region, **_kw: fixed
+            )
         self._monkeypatch.setattr(
             sys,
             "argv",
