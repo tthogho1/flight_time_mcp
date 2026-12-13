@@ -3,14 +3,16 @@
 | 項目 | 内容 |
 |---|---|
 | 作成日 | 2026-12-02 |
+| 更新日 | 2026-12-13（`AWS_REGION` の形式検証 UT-CFG-014 を追加、ライブラリロガーの一覧から boto3・botocore・s3transfer を削除（UT-LOG-023）） |
 | 入力資料 | `docs/specs/detailed-design.md` 0.3（1-1 起動、3-3 ログ設計（出力方式・リクエストトレーシング・ログレベル・項目・出力しないもの）、5-1 パラメータ一覧（環境変数）、5-2 ログのイベント種別、9-1 起動時のログ設定） |
-| 対象 | `config.py` の `Settings`（検証・`public_dict`）と既定値の定数、`logging_setup.py` の `JsonFormatter`・`request_id_var`・`configure_logging` |
+| 対象 | `config.py` の `Settings`（検証・`public_dict`）と既定値の定数・`AWS_REGION_PATTERN`、`logging_setup.py` の `JsonFormatter`・`request_id_var`・`configure_logging` |
 | 実行手段 | すべて pytest（`tests/unit/test_config.py`、`tests/unit/test_logging_setup.py`） |
 
 ## 1. テスト方針
 
 - `Settings` は環境変数だけから読み込まれる（`.env` ファイルは読まない）。テストは `monkeypatch` で環境変数を**すべて消してから**必要なものだけ設定し、実行環境（開発者のシェルや CI）の影響を受けない（冪等性）。
 - API キーを含む設定値の扱い（`SecretStr`、`repr` で隠す、ログに出さない）は、セキュリティ要件（設計 3-3「出力しないもの」）として個別に確認する。
+- `AWS_REGION` は DuckDB の S3 シークレット作成に渡される値のため、形式を検証する（UT-CFG-014）。正常値と異常値の両方を確認し、SQL やホスト名として解釈されうる文字列が通らないことを確かめる。
 - `JsonFormatter` は、`logging.LogRecord` を直接作って `format()` に渡すか、専用のロガーとハンドラーで確認する。時刻は `record.created` を固定して再現性を確保する。
 - `configure_logging` はルートロガーというグローバル状態を書き換えるため、各ケースの前後でルートロガーのハンドラー・レベルと、設定対象のライブラリロガーのレベルを保存・復元するフィクスチャを使う（テスト間の影響を避ける）。出力先 stdout は `capsys` で取得する。
 - 外部通信はない。
@@ -376,6 +378,42 @@
 
 - `s3://wikivoyage-bucket/pages/oag-export/data`、`ap-northeast-1`、`INFO`、`32`、`{DEBUG, INFO, WARNING, ERROR, CRITICAL}`
 
+## UT-CFG-014 AWS_REGION の形式検証
+
+- **ID**: UT-CFG-014
+- **観点**: 異常値
+- **実行手段**: pytest
+- **理由**: -
+
+### 概要
+
+`AWS_REGION` が AWS のリージョン名の形式（`AWS_REGION_PATTERN = [a-z]{2}(-[a-z]+)+-[0-9]` に全体一致、`fullmatch`）のときだけ受け付けられ、それ以外は `ValidationError` になることを確認する。この値は DuckDB の S3 シークレット作成（`REGION $region`）に渡されるため、不正な文字列（SQL 断片・ホスト名風の文字列など）を起動時に拒否する（設計 5-1）。
+
+### 前提条件
+
+- `clean_env` と有効な `MCP_API_KEY`（`"k" * 32`）
+
+### 入力
+
+| AWS_REGION | 期待 |
+|---|---|
+| `ap-northeast-1` | 受け付ける（東京。既定値と同じ形式） |
+| `us-east-1` | 受け付ける |
+| `us-gov-west-1` | 受け付ける（ハイフン区切りの部分が 2 つ） |
+| `cn-north-1` | 受け付ける（中国リージョン） |
+| `""`（空文字） | エラー |
+| `AP-NORTHEAST-1` | エラー（大文字） |
+| `ap-northeast` | エラー（末尾の数字がない） |
+| `ap-northeast-1x` | エラー（末尾に余分な文字。部分一致ではなく全体一致であること） |
+| `ap-northeast-1'; DROP` | エラー（SQL 断片を含む） |
+| `evil.com/` | エラー（ホスト名・パス風の文字列） |
+
+### 期待結果
+
+- 受け付ける場合、`Settings().aws_region` が入力と等しいこと
+- エラーの場合、`pydantic.ValidationError` が発生し、メッセージに `AWS_REGION must be an AWS region name` が含まれること
+- `AWS_REGION` を指定しない場合は既定値 `ap-northeast-1`（UT-CFG-001）で、この検証を通ること
+
 ### 3-2. JsonFormatter / request_id_var
 
 ## UT-LOG-001 1 行 1 JSON と必須項目
@@ -707,7 +745,7 @@
 
 ### 概要
 
-MCP SDK・boto3 などのライブラリのログが INFO 以下で出ないよう、レベルが `WARNING` になることを確認する（設計 3-3）。
+MCP SDK・HTTP クライアントなどのライブラリのログが INFO 以下で出ないよう、レベルが `WARNING` になることを確認する（設計 3-3）。S3 の取得を boto3 から DuckDB httpfs に変更したため、boto3・botocore・s3transfer は対象に含めない。
 
 ### 前提条件
 
@@ -719,7 +757,7 @@ MCP SDK・boto3 などのライブラリのログが INFO 以下で出ないよ�
 
 ### 期待結果
 
-- ロガー `mcp`・`botocore`・`boto3`・`s3transfer`・`urllib3`・`uvicorn`・`httpx` のレベルがすべて `WARNING` であること
+- ロガー `mcp`・`urllib3`・`uvicorn`・`httpx` のレベルがすべて `WARNING` であること
 - アプリのロガー（`flight_time_mcp`）の実効レベルは `DEBUG` のままであること
 
 ## 4. 対象外・持ち越し

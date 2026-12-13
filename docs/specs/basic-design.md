@@ -172,7 +172,7 @@ graph TB
 
 | 区分 | 採用技術 | 備考 |
 | --- | --- | --- |
-| 言語 | Python 3.14 | 必要なライブラリ（mcp 2.3.0、duckdb 2.0.1、boto3、uvicorn、pydantic 2.14）が 3.14.7 で動くことを確認済み |
+| 言語 | Python 3.14 | 必要なライブラリ（mcp 2.3.0、duckdb 2.0.1（httpfs・aws 拡張）、uvicorn、pydantic 2.14）が 3.14.7 で動くことを確認済み |
 | パッケージ管理 | uv | `pyproject.toml` と `uv.lock` |
 | MCP フレームワーク | `mcp` 2.x（公式 Python SDK、`MCPServer`） | Streamable HTTP、ステートレス、JSON レスポンス。1.x の `FastMCP` は 2.x で `MCPServer` に名前が変わり、API も一部変わっている |
 | ASGI サーバー | uvicorn | |

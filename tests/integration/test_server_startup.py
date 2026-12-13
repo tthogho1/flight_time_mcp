@@ -13,11 +13,11 @@ from types import SimpleNamespace
 
 import httpx2
 import pytest
-from botocore.exceptions import ClientError, ReadTimeoutError
 
 import flight_time_mcp.__main__ as main_module
 import flight_time_mcp.app as app_module
 from flight_time_mcp.app import create_app
+from flight_time_mcp.data import sql
 from flight_time_mcp.data.store import DataStore, StoreState, fetch_dicts
 from flight_time_mcp.errors import DataNotReadyError
 from tests.fixtures.make_integration_fixtures import (
@@ -33,7 +33,6 @@ from tests.integration.helpers import (
     BASE_URL,
     TIMESTAMP,
     UUID4,
-    FakeS3,
     ServerProcess,
     blocking_loader,
     free_port,
@@ -380,19 +379,12 @@ async def test_it_start_010_地点マスタcsvがない場合(logs, tmp_path, ds
         assert failed[0]["level"] == "CRITICAL"
 
 
-_S3_ERRORS = {
-    "403": ClientError({"Error": {"Code": "AccessDenied", "Message": "Access Denied"}}, "GetObject"),
-    "404": ClientError({"Error": {"Code": "NoSuchKey", "Message": "No such key"}}, "GetObject"),
-    "timeout": ReadTimeoutError(endpoint_url="https://test-bucket.s3.amazonaws.com/oag/data.parquet"),
-}
-
-
-@pytest.mark.parametrize("pattern", list(_S3_ERRORS))
-async def test_it_start_011_s3取得失敗(pattern, logs, monkeypatch, ds_loc_dir):
+@pytest.mark.parametrize("pattern", ["403", "404", "timeout"])
+async def test_it_start_011_s3取得失敗(pattern, logs, monkeypatch, fake_s3, ds_loc_dir):
     secret = "dummy-secret-access-key-0123456789"
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIADUMMYDUMMYDUMMY")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", secret)
-    fake = FakeS3(error=_S3_ERRORS[pattern]).install(monkeypatch)
+    fake = fake_s3(error=pattern).install(monkeypatch)
     logs.configure("INFO")
     settings = settings_for("s3://test-bucket/oag/data.parquet", ds_loc_dir)
 
@@ -409,26 +401,32 @@ async def test_it_start_011_s3取得失敗(pattern, logs, monkeypatch, ds_loc_di
             assert "AKIADUMMYDUMMYDUMMY" not in text
             assert secret not in text
 
-    # S3 クライアントの設定: 接続 5 秒・読み取り 20 秒・標準モードのリトライ（最大 3 回）
-    assert [service for service, _ in fake.client_calls] == ["s3"]
-    config = fake.client_calls[0][1]["config"]
-    assert config.connect_timeout == 5
-    assert config.read_timeout == 20
-    assert config.retries == {"mode": "standard", "max_attempts": 3}
-    assert fake.downloads == [("test-bucket", "oag/data.parquet")]  # GetObject 相当の 1 操作だけ
+    # 本物の設定（autoinstall 無効、httpfs・aws の LOAD、http_timeout・http_retries、
+    # credential_chain のシークレット）を実行してから、S3 のオブジェクトを直接読みに行っている
+    assert fake.executed == [
+        sql.DISABLE_EXTENSION_AUTOINSTALL,
+        *sql.LOAD_S3_EXTENSIONS,
+        *sql.SET_S3_HTTP_OPTIONS,
+        sql.CREATE_S3_SECRET,
+    ]
+    assert fake.requests
+    assert {path for _, path in fake.requests} == {"/test-bucket/oag/data.parquet"}
 
 
-async def test_it_start_011_s3取得成功後のリクエストはs3を呼ばない(monkeypatch, ds_oag_path, ds_loc_dir):
-    fake = FakeS3(source=ds_oag_path).install(monkeypatch)
+async def test_it_start_011_s3取得成功後のリクエストはs3を呼ばない(
+    monkeypatch, fake_s3, ds_oag_path, ds_loc_dir
+):
+    fake = fake_s3(source=ds_oag_path).install(monkeypatch)
     settings = settings_for("s3://test-bucket/oag/data.parquet", ds_loc_dir)
     async with running_app(settings) as env:
-        assert len(fake.downloads) == 1
+        assert fake.prepared_uris == ["s3://test-bucket/oag/data.parquet"]
+        requests = len(fake.requests)
+        assert requests > 0
 
         _, result = await raw_tool(env.client, "search_locations", {"query": "東京"})
 
         assert result["isError"] is False
-        assert len(fake.downloads) == 1
-        assert len(fake.client_calls) == 1
+        assert len(fake.requests) == requests
 
 
 async def test_it_start_012_読み込み失敗時の自プロセス終了(logs, monkeypatch, tmp_path, ds_loc_dir):

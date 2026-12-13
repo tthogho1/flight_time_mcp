@@ -61,9 +61,9 @@ def main():
         df.columns = OAG_COLUMNS
     else:
         print(
-            f"警告: カラム数が一致しません "
-            f"(データ: {len(df.columns)}列, 定義: {len(OAG_COLUMNS)}列)。"
-            " カラム名の割り当てをスキップします。"
+            f"Warning: column count mismatch "
+            f"(data: {len(df.columns)} columns, schema: {len(OAG_COLUMNS)} columns)."
+            " Skipping column name assignment."
         )
 
     print(f"Rows: {len(df)}")

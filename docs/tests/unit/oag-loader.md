@@ -3,14 +3,16 @@
 | 項目 | 内容 |
 |---|---|
 | 作成日 | 2026-12-02 |
-| 入力資料 | `docs/specs/detailed-design.md` 0.3（2-3 クラス・モジュール一覧、4-2 OAG 生データからの変換、5-2 OAG のコード値、5-3 メッセージ、6-2 Amazon S3、7-2 テストデータ） |
-| 対象 | `src/flight_time_mcp/data/oag.py` の `OagLoader`（`fetch` / `load_flights` / `extract_location_codes` / `_load_raw` / `_build_flights`）、`FlightsBuildStats`、`data/oag_schema.py` の列定義 |
+| 更新日 | 2026-12-13（S3 取得を boto3 ダウンロードから DuckDB httpfs による直接読み込みに変更したことに伴い、3-1 を `fetch` から `prepare_source` に書き換え） |
+| 入力資料 | `docs/specs/detailed-design.md` 0.3（1-1 起動とデータ読み込み、2-3 クラス・モジュール一覧、4-2 OAG 生データからの変換、5-1 定数（S3 のタイムアウト・リトライ・シークレット名）、5-2 OAG のコード値、5-3 メッセージ、6-2 Amazon S3、7-2 テストデータ） |
+| 対象 | `src/flight_time_mcp/data/oag.py` の `OagLoader`（`prepare_source` / `load_flights` / `extract_location_codes` / `_load_raw` / `_build_flights`）、`FlightsBuildStats`、`data/oag_schema.py` の列定義、`data/sql.py` の S3 設定用 SQL（`DISABLE_EXTENSION_AUTOINSTALL`、`SET_S3_HTTP_OPTIONS`、`CREATE_S3_SECRET`、`S3_SECRET_NAME`） |
 | 実行手段 | すべて pytest（`tests/unit/test_oag_loader.py`） |
 
 ## 1. テスト方針
 
-- `OagLoader` は「取得（`fetch`）」と「読み込み・変換（`load_flights` / `extract_location_codes`）」の 2 責務を持つ。取得は S3 クライアントをモックし、変換は**実際の DuckDB（インメモリ）と小さな Parquet**で確認する（SQL の挙動そのものが検証対象のため、DuckDB はモックしない）。
-- 外部ネットワーク（S3）には接続しない。`boto3.client` を `flight_time_mcp.data.oag` 内でパッチし、`download_file` の呼び出しと例外を確認する。ローカルパスの取得は `tmp_path` のファイルで確認する。
+- `OagLoader` は「読み込み元の準備（`prepare_source(cur, uri)`）」と「読み込み・変換（`load_flights` / `extract_location_codes`）」の 2 責務を持つ。`prepare_source` は、ローカルパスなら存在を確認してそのまま返し、`s3://` なら DuckDB の httpfs / aws 拡張を使って S3 を直接読めるようにカーソルを設定して URI を返す（ファイルのダウンロード・コピーはしない）。変換は**実際の DuckDB（インメモリ）と小さな Parquet**で確認する（SQL の挙動そのものが検証対象のため、DuckDB はモックしない）。
+- `prepare_source` は **DuckDB カーソルのモック**（`MagicMock(spec=duckdb.DuckDBPyConnection)`）で確認する。カーソルの `execute` に渡された SQL（と引数）を順に記録し、実行された SQL の内容と順序、失敗時の例外変換を検証する。拡張のインストールやネットワーク接続は発生しない（外部ネットワーク（S3）には接続しない）。ローカルパスの確認は `tmp_path` のファイルで行う。
+- `load_flights` / `extract_location_codes` の読み込み元引数は `source: str`（ローカルパスまたは `s3://` URI の文字列）。テストでは `str(path)` を渡す。
 - 除外条件（設計 4-2 SQL-L02、5-2）は「残す値」と「除外する値」の両方を確認する。除外条件は 1 行ずつ独立に確認し、他の列は正常値（FX-OAG-BASE）にしておく。
 - 時刻・所要時間・日のずれは境界値（0 / 1439 / 1440、ELPTIM の 0 と 1）を確認する。
 - ログ（`rows_dropped`）は `caplog` で、イベント名・レベル・件数を確認する。
@@ -87,7 +89,7 @@
 
 ## 3. テストケース一覧
 
-### 3-1. fetch（取得）
+### 3-1. prepare_source（読み込み元の準備）
 
 ## UT-OAG-001 ローカルパスはそのまま返す
 
@@ -98,22 +100,21 @@
 
 ### 概要
 
-`s3://` で始まらない URI はローカルファイルとして扱い、コピーやダウンロードをせずそのパスを返すことを確認する（設計 5-1 `OAG_PARQUET_URI`）。
+`s3://` で始まらない URI はローカルファイルとして扱い、存在を確認したうえでそのパスを文字列のまま返し、DuckDB に SQL を実行しないことを確認する（設計 5-1 `OAG_PARQUET_URI`）。
 
 ### 前提条件
 
 - `tmp_path` に空でもよい Parquet ファイル `a.parquet` を作る
-- `boto3.client` をモックにし、呼ばれたら失敗させる
+- DuckDB カーソルのモック（`mock_cur`）。実行された SQL を記録する
 
 ### 入力
 
-- `OagLoader("ap-northeast-1").fetch(str(tmp_path / "a.parquet"), workdir=tmp_path / "work")`
+- `OagLoader("ap-northeast-1").prepare_source(mock_cur, str(tmp_path / "a.parquet"))`
 
 ### 期待結果
 
-- 戻り値が `Path(入力のパス)` と等しいこと
-- `boto3.client` が呼ばれないこと
-- `workdir` 配下にファイルが作られないこと
+- 戻り値が入力のパス文字列（`str(tmp_path / "a.parquet")`）と等しいこと
+- `mock_cur.execute` が一度も呼ばれないこと（SQL を実行しない）
 
 ## UT-OAG-002 ローカルパスが存在しない
 
@@ -128,7 +129,7 @@
 
 ### 前提条件
 
-- なし
+- DuckDB カーソルのモック（`mock_cur`）
 
 ### 入力
 
@@ -142,9 +143,9 @@
 ### 期待結果
 
 - いずれも `DataLoadError` が発生し、メッセージに `OAG file not found` と入力の URI が含まれること
-- ネットワークアクセスが発生しないこと
+- `mock_cur.execute` が呼ばれないこと（S3 の設定もネットワークアクセスも発生しない）
 
-## UT-OAG-003 S3 からのダウンロード成功
+## UT-OAG-003 S3 を httpfs で直接読む設定を順に実行し、URI を返す
 
 - **ID**: UT-OAG-003
 - **観点**: 正常値
@@ -153,46 +154,55 @@
 
 ### 概要
 
-`s3://<bucket>/<key>` が、バケットとキーに分解されて 1 回だけダウンロードされ、作業ディレクトリ内のファイルのパスが返ることを確認する（設計 6-2「`download_file` で一時ディレクトリに保存」）。
+`s3://<bucket>/<key>` が指定されたとき、ダウンロードはせず、DuckDB の拡張の自動インストールを無効にしてから httpfs / aws 拡張を読み込み、タイムアウト・リトライを設定し、S3 シークレットを作成して、URI をそのまま返すことを確認する（設計 5-1 定数「HTTP タイムアウト 10 秒、リトライ 2 回」、6-2 Amazon S3）。
 
 ### 前提条件
 
-- `flight_time_mcp.data.oag.boto3.client` をモックに差し替える（`download_file` は成功して何もしない）
+- DuckDB カーソルのモック（`mock_cur`）。`execute` の呼び出し（SQL と引数）を順に記録する
+- リージョンは `OagLoader("ap-northeast-1")` で渡す
 
 ### 入力
 
-- `OagLoader("ap-northeast-1").fetch("s3://wikivoyage-bucket/pages/oag-export/data", workdir)`
+- `OagLoader("ap-northeast-1").prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")`
 
 ### 期待結果
 
-- `boto3.client` が `"s3"`、`region_name="ap-northeast-1"` で 1 回だけ呼ばれること
-- `download_file` が `Bucket="wikivoyage-bucket"`、`Key="pages/oag-export/data"`、保存先 `str(workdir / "oag.parquet")` で 1 回だけ呼ばれること（位置引数でもキーワード引数でもよい。値が一致すること）
-- 戻り値が `workdir / "oag.parquet"` であること
+- 戻り値が入力の URI 文字列（`s3://wikivoyage-bucket/pages/oag-export/data`）と等しいこと
+- `mock_cur.execute` の呼び出しが、次の順序・内容とちょうど一致すること（過不足・順序違いがないこと）
+  1. `sql.DISABLE_EXTENSION_AUTOINSTALL`（`SET autoinstall_known_extensions = false`）
+  2. `LOAD httpfs`
+  3. `LOAD aws`
+  4. `SET http_timeout = 10`
+  5. `SET http_retries = 2`
+  6. `sql.CREATE_S3_SECRET` と、パラメータ `{"region": "ap-northeast-1"}`
 
-## UT-OAG-004 S3 クライアントのタイムアウトとリトライの設定
+## UT-OAG-004 S3 シークレットの SQL の内容
 
 - **ID**: UT-OAG-004
-- **観点**: 条件分岐
+- **観点**: セキュリティ
 - **実行手段**: pytest
 - **理由**: -
 
 ### 概要
 
-S3 が応答しないまま起動が止まらないよう、タイムアウトとリトライが設定されていることを確認する（設計 5-1 定数「接続 5 秒、読み取り 20 秒、最大 3 回試行（`standard`）」）。
+S3 の認証が認証情報チェーン（IAM ロール等）で行われ、リージョンが SQL に埋め込まれずパラメータで渡されること、拡張の自動インストールが無効にされることを、SQL 定数の内容で確認する（設計 6-2。認証情報をコード・SQL に書かない）。
 
 ### 前提条件
 
-- UT-OAG-003 と同じモック
+- なし（`flight_time_mcp.data.sql` の定数を直接確認する。DuckDB には接続しない）
 
 ### 入力
 
-- S3 URI で `fetch` を呼ぶ
+- `sql.CREATE_S3_SECRET`、`sql.S3_SECRET_NAME`、`sql.DISABLE_EXTENSION_AUTOINSTALL`
 
 ### 期待結果
 
-- `boto3.client` に渡された `config`（`botocore.config.Config`）が `connect_timeout == 5`、`read_timeout == 20`、`retries == {"mode": "standard", "max_attempts": 3}` であること
+- `CREATE_S3_SECRET` に `PROVIDER credential_chain` が含まれること
+- `CREATE_S3_SECRET` に `SECRET <S3_SECRET_NAME> `（シークレット名は定数 `S3_SECRET_NAME` から組み立てられている）が含まれること
+- `CREATE_S3_SECRET` に `REGION $region`（名前付きパラメータ）が含まれ、具体的なリージョン名・アクセスキー等の値が含まれないこと
+- `DISABLE_EXTENSION_AUTOINSTALL == "SET autoinstall_known_extensions = false"` であること
 
-## UT-OAG-005 S3 のダウンロード失敗
+## UT-OAG-005 S3 の設定に失敗
 
 - **ID**: UT-OAG-005
 - **観点**: 例外ハンドリング
@@ -201,26 +211,27 @@ S3 が応答しないまま起動が止まらないよう、タイムアウト�
 
 ### 概要
 
-S3 のエラー（403 / 404 / 接続失敗）が `DataLoadError` に変換され、原因の例外が連鎖されることを確認する（設計 6-2 エラー）。
+S3 の設定中に DuckDB が例外を送出した場合、`DataLoadError`（原因の例外を連鎖）に変換されることを確認する。拡張の読み込み失敗と、それ以外の設定失敗でメッセージが区別される（設計 6-2 エラー）。
 
 ### 前提条件
 
-- `download_file` が下記の例外を送出するモック
+- DuckDB カーソルのモック（`mock_cur`）。`execute` が、下記の SQL を実行しようとしたときだけ `duckdb.IOException("boom")`（このインスタンスを `error` とする）を送出する
 
 ### 入力
 
-| ケース | 例外 |
-|---|---|
-| a | `botocore.exceptions.ClientError`（`Error.Code=403`、`download_file` 操作） |
-| b | `botocore.exceptions.ClientError`（`Error.Code=404`） |
-| c | `botocore.exceptions.EndpointConnectionError`（`BotoCoreError` の派生） |
-| d | `botocore.exceptions.ReadTimeoutError` |
+| ケース | 失敗させる SQL | 期待するメッセージ |
+|---|---|---|
+| a | `LOAD httpfs` | `failed to load the DuckDB httpfs/aws extensions` |
+| b | `LOAD aws` | `failed to load the DuckDB httpfs/aws extensions` |
+| c | `SET http_timeout = 10` | `failed to configure S3 access` |
+| d | `sql.CREATE_S3_SECRET` | `failed to configure S3 access` |
+
+- 各ケースで `OagLoader("ap-northeast-1").prepare_source(mock_cur, "s3://wikivoyage-bucket/pages/oag-export/data")` を呼ぶ
 
 ### 期待結果
 
-- いずれも `DataLoadError` が発生すること
-- メッセージに `failed to download OAG data` と入力の URI が含まれること
-- `__cause__` が元の例外であること
+- いずれも `DataLoadError` が発生し、メッセージに上表の文言が含まれること
+- `__cause__` が元の例外 `error` と同一のオブジェクトであること
 
 ## UT-OAG-006 S3 の URI が不正
 
@@ -231,11 +242,11 @@ S3 のエラー（403 / 404 / 接続失敗）が `DataLoadError` に変換され
 
 ### 概要
 
-バケットまたはキーが空の `s3://` URI は、ダウンロードを試みる前に `DataLoadError` になることを確認する。
+バケットまたはキーが空の `s3://` URI は、S3 の設定を行う前に `DataLoadError` になることを確認する。
 
 ### 前提条件
 
-- `boto3.client` をモックに差し替える
+- DuckDB カーソルのモック（`mock_cur`）
 
 ### 入力
 
@@ -249,7 +260,7 @@ S3 のエラー（403 / 404 / 接続失敗）が `DataLoadError` に変換され
 ### 期待結果
 
 - いずれも `DataLoadError`（メッセージに `invalid S3 URI` と入力の URI）が発生すること
-- `download_file` が呼ばれないこと
+- `mock_cur.execute` が呼ばれないこと（SQL を実行しない）
 
 ### 3-2. 読み込み（列の割り当てと列数チェック）
 
@@ -271,7 +282,7 @@ S3 のエラー（403 / 404 / 接続失敗）が `DataLoadError` に変換され
 
 ### 入力
 
-- `OagLoader.load_flights(cur, path)`
+- `OagLoader.load_flights(cur, source)`（`source` は Parquet のパス文字列 `str(path)`）
 
 ### 期待結果
 
@@ -327,7 +338,7 @@ S3 のエラー（403 / 404 / 接続失敗）が `DataLoadError` に変換され
 
 ### 入力
 
-- 上の各ファイルで `OagLoader.load_flights(cur, path)`
+- 上の各ファイルで `OagLoader.load_flights(cur, str(path))`
 
 ### 期待結果
 
@@ -1000,7 +1011,7 @@ Parquet の値に SQL 断片や制御文字が含まれていても、SQL とし
 
 ### 入力
 
-- `OagLoader.extract_location_codes(cur, path)`
+- `OagLoader.extract_location_codes(cur, source)`（`source` は Parquet のパス文字列 `str(path)`）
 
 ### 期待結果
 
@@ -1047,5 +1058,5 @@ Parquet の値に SQL 断片や制御文字が含まれていても、SQL とし
 |---|---|
 | 本物の OAG データで 46,444 行になること | 総合テスト（`-m aws`）で確認する（設計 7-3） |
 | `ORDER BY DEPAPT, ARRAPT, dep_m` による物理的な並びと zonemap の効果 | 観測できない性能特性のため、性能テスト（総合）で確認する |
-| S3 の実接続・IAM 権限・リトライの実動作 | 外部サービスのため単体では確認しない。結合・総合テスト（実環境）に委ねる |
+| S3 の実接続・IAM 権限・httpfs / aws 拡張の実際の読み込み・タイムアウトとリトライの実動作・S3 上の Parquet の読み取り | 外部サービスのため単体では確認しない（`prepare_source` は実行する SQL の内容と順序までを確認する）。結合・総合テスト（実環境、`-m aws`）に委ねる |
 | `DataLoader` との連携（例外変換・状態遷移） | `data-store-and-loader.md` で確認する |

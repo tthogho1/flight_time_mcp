@@ -3,6 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 作成日 | 2026-12-02 |
+| 更新日 | 2026-12-13（OAG の S3 取得を DuckDB httpfs による直接読み込みに変更したことに伴い、UT-ORC-002 を「Python 側で一時ディレクトリを作らない」確認に変更。`print_report` の表示を英語にしたことに伴い、UT-REP-014 の期待する文言を変更） |
 | 入力資料 | `docs/specs/detailed-design.md` 0.3（1-9 地点マスタ作成（アクティビティ図・行政区画名の判定表）、2-3 地点マスタ作成のクラス・関数、2-4 共通化、6-5 OurAirports、6-6 Wikidata、9-1 地点マスタの都市名・書き出し） |
 | 対象 | `scripts/locations_builder/merge.py`（`build_master`・`read_manual_aliases`・`write_master`）、`http.py`（`with_retry`・`_retry_after_seconds`・`new_client`）、`ourairports.py`（`parse_ourairports`・`fetch_ourairports`）、`wikidata.py`（`parse_bindings`・`choose_items`・`fetch_wikidata`）、`oag_codes.py`（`extract_oag_codes`）、`scripts/build_locations.py`（`main`・`replace_master_files`・`print_report`） |
 | 実行手段 | すべて pytest（`tests/unit/test_locations_builder_*.py`。`scripts/` を `sys.path` に加える設定を `conftest.py` に置く） |
@@ -13,7 +14,7 @@
 - **外部ネットワーク（S3・OurAirports・Wikidata）には接続しない**。
   - 組み立て（`build_master`）は、`OagAirport` / `OurAirport` / `WikidataAirport` / `ManualAlias` のデータクラスをテスト内で直接作って渡す（HTTP・ファイルは使わない）。
   - HTTP 取得（`with_retry`・`fetch_ourairports`・`fetch_wikidata`）は、`httpx.MockTransport` を持つクライアントに差し替え（`new_client` をパッチ）、`time.sleep` もパッチして待たない。
-  - OAG の取得（`extract_oag_codes`）は、ローカルの小さな Parquet（`oag-loader.md` の作り方）を使う。
+  - OAG の取得（`extract_oag_codes`）は、ローカルの小さな Parquet（`oag-loader.md` の作り方）を使う。ローカルパスなので S3 の設定（`OagLoader.prepare_source` の S3 分岐）は通らない。
 - 期待値は設計 1-9 の規則（名前の優先順位、行政区画名の判定、`municipality` の扱い、別名の生成）から手計算する。
 - 検証する観点は、設計書の「例」に挙がっている既知の事例（成田、ジャカルタ、エリー郡、バンコク）を再現するデータで確認する。
 - 都市名が `municipality`（OurAirports）から決まる場合、その名前も都市の別名になる。`municipality` 由来の**別名の追加ルール**（全空港で一致したときだけ）を確認するケースでは、Wikidata の就航都市名を与えて都市名と切り離す。
@@ -1027,7 +1028,7 @@ Wikidata の取得に失敗したとき、何も書き出さずに終了コー�
 
 ### 期待結果
 
-- 両方の標準出力に、出力先、各ファイルの件数（2 / 1 / 5）、日本語名がない空港 1 件・都市 0 件、`OurAirports にない空港` の 1 件と `B` が含まれること
+- 両方の標準出力に、出力先、各ファイルの件数（`airports.csv : 2 rows` / `cities.csv   : 1 rows` / `aliases.csv  : 5 rows`）、`Airports without a Japanese name: 1`・`Cities without a Japanese name: 0`、`Airports not in OurAirports: 1` と `B` が含まれること（表示は英語）
 - `airport:XXX:どこか` は (b) にだけ含まれること
 
 ### 3-6. HTTP のリトライ（http.py）
@@ -1544,7 +1545,7 @@ OAG の Parquet（ローカル）から、空港ごとに「出現回数が最�
   - `NRT`: `OagAirport("NRT", "TYO", "JP", 3)`（`TYO` が 2 回、`NRT` が 1 回のため `TYO`）
 - 外部通信が発生しないこと（ローカルパス）
 
-## UT-ORC-002 取得の失敗と一時ファイル
+## UT-ORC-002 取得の失敗と一時ディレクトリ
 
 - **ID**: UT-ORC-002
 - **観点**: 例外ハンドリング
@@ -1553,7 +1554,9 @@ OAG の Parquet（ローカル）から、空港ごとに「出現回数が最�
 
 ### 概要
 
-OAG ファイルがないとき `DataLoadError` が伝わること、作業用の一時ディレクトリが残らないことを確認する。
+OAG ファイルがないとき `DataLoadError` が伝わること、および成功時・失敗時のどちらでも Python 側で一時ディレクトリを作らないことを確認する。S3 のデータは DuckDB（httpfs）が直接読む構成に変わり、ダウンロード用の一時ディレクトリは不要になった（設計 1-9、6-2）。
+
+確認範囲は **Python の `tempfile` を通る一時ディレクトリだけ**である。DuckDB（C++）が内部で使う一時領域は `tempfile` を通らないため、このケースでは検出できず対象外とする。
 
 ### 前提条件
 
@@ -1567,13 +1570,14 @@ OAG ファイルがないとき `DataLoadError` が伝わること、作業用�
 ### 期待結果
 
 - (a) `DataLoadError`（`OAG file not found`）
-- (a)(b) どちらも実行後に `flight-time-mcp-b01-` で始まるディレクトリが残っていないこと
+- (a)(b) どちらも実行後に、設定した一時ディレクトリの中に `flight-time-mcp-b01-` で始まるディレクトリが作られていないこと（Python 側で一時ディレクトリを作らない）
 
 ## 4. 対象外・持ち越し
 
 | 項目 | 扱い |
 |---|---|
 | 本物の OurAirports・Wikidata・OAG（S3）への接続と、取得結果の品質 | 外部サービスのため単体では行わない。`uv run python scripts/build_locations.py` を実行して出力 CSV を目視確認する（手動の運用手順） |
+| DuckDB 内部の一時領域（スピルファイル等）が作られないこと | `tempfile` を通らず Python からは観測できないため、UT-ORC-002 の対象外 |
 | 本物の地点マスタ（`data/locations/*.csv`）の内容 | 総合テスト（利用シーン）で確認する |
 | `manual_aliases.csv`（実データ）の内容の妥当性 | 作成時のレビューで確認する |
 | SPARQL クエリ文そのものの構文 | 本物の Wikidata でしか検証できないため、手動実行の確認とする |

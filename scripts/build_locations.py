@@ -34,22 +34,22 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
 
-    print("1/4 OAG データから空港・都市コードを抽出")
+    print("1/4 Extracting airport and city codes from the OAG data")
     oag = extract_oag_codes(args.oag_uri, args.aws_region)
-    print(f"  空港 {len(oag)} 件、都市 {len({a.city_code for a in oag.values()})} 件")
+    print(f"  {len(oag)} airports, {len({a.city_code for a in oag.values()})} cities")
 
     try:
-        print("2/4 OurAirports を取得")
+        print("2/4 Fetching OurAirports")
         ourairports = fetch_ourairports()
-        print(f"  IATA コード付きの空港 {len(ourairports)} 件")
-        print("3/4 Wikidata を問い合わせ")
+        print(f"  {len(ourairports)} airports with an IATA code")
+        print("3/4 Querying Wikidata")
         wikidata = fetch_wikidata(oag.keys())
-        print(f"  該当 {len(wikidata)} 件")
+        print(f"  {len(wikidata)} matches")
     except Exception as e:
-        print(f"外部データの取得に失敗したため、何も書き出さずに終了します: {e}", file=sys.stderr)
+        print(f"Failed to fetch external data; exiting without writing anything: {e}", file=sys.stderr)
         return 1
 
-    print("4/4 地点マスタを組み立てて書き出し")
+    print("4/4 Building and writing the location master")
     data = build_master(oag, ourairports, wikidata, read_manual_aliases(args.manual))
     replace_master_files(data, args.output)
     print_report(data, args.output)
@@ -86,17 +86,17 @@ def replace_master_files(data: MasterData, output: Path) -> None:
 
 def print_report(data: MasterData, output: Path) -> None:
     print()
-    print(f"出力先: {output}")
-    print(f"  airports.csv : {len(data.airports)} 件")
-    print(f"  cities.csv   : {len(data.cities)} 件")
-    print(f"  aliases.csv  : {len(data.aliases)} 件")
-    print(f"  日本語名がない空港: {len(data.airports_without_ja)} 件")
-    print(f"  日本語名がない都市: {len(data.cities_without_ja)} 件")
-    print(f"  名前がない空港: {len(data.airports_without_name)} 件 {data.airports_without_name[:20]}")
-    print(f"  OurAirports にない空港: {len(data.airports_not_in_ourairports)} 件")
+    print(f"Output: {output}")
+    print(f"  airports.csv : {len(data.airports)} rows")
+    print(f"  cities.csv   : {len(data.cities)} rows")
+    print(f"  aliases.csv  : {len(data.aliases)} rows")
+    print(f"  Airports without a Japanese name: {len(data.airports_without_ja)}")
+    print(f"  Cities without a Japanese name: {len(data.cities_without_ja)}")
+    print(f"  Airports without a name: {len(data.airports_without_name)} {data.airports_without_name[:20]}")
+    print(f"  Airports not in OurAirports: {len(data.airports_not_in_ourairports)}")
     print(f"    {data.airports_not_in_ourairports[:50]}")
     if data.skipped_manual:
-        print(f"  地点マスタにないため使わなかった手作業の別名: {data.skipped_manual}")
+        print(f"  Manual aliases skipped (not in the location master): {data.skipped_manual}")
 
 
 if __name__ == "__main__":

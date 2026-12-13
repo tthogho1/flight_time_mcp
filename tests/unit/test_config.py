@@ -208,6 +208,22 @@ def test_ut_cfg_012_locations_dir_を環境変数で指定する(make_settings):
     assert s.locations_dir == Path("/app/data/locations")
 
 
+@pytest.mark.parametrize("region", ["ap-northeast-1", "us-east-1", "us-gov-west-1", "cn-north-1"])
+def test_ut_cfg_014_aws_region_の形式_受け付ける(make_settings, region):
+    s = make_settings(MCP_API_KEY=VALID_KEY, AWS_REGION=region)
+    assert s.aws_region == region
+
+
+@pytest.mark.parametrize(
+    "region",
+    ["", "AP-NORTHEAST-1", "ap-northeast", "ap-northeast-1x", "ap-northeast-1'; DROP", "evil.com/"],
+    ids=["empty", "upper", "no-digit", "suffix", "sql", "host"],
+)
+def test_ut_cfg_014_aws_region_の形式_エラー(make_settings, region):
+    with pytest.raises(ValidationError, match="AWS_REGION must be an AWS region name"):
+        make_settings(MCP_API_KEY=VALID_KEY, AWS_REGION=region)
+
+
 def test_ut_cfg_013_既定値の定数():
     assert config.DEFAULT_OAG_PARQUET_URI == "s3://wikivoyage-bucket/pages/oag-export/data"
     assert config.DEFAULT_AWS_REGION == "ap-northeast-1"

@@ -12,7 +12,7 @@ import pytest
 
 from flight_time_mcp.logging_setup import JsonFormatter, configure_logging, request_id_var
 
-LIBRARY_LOGGERS = ("mcp", "botocore", "boto3", "s3transfer", "urllib3", "uvicorn", "httpx")
+LIBRARY_LOGGERS = ("mcp", "urllib3", "uvicorn", "httpx")
 
 
 class _Capture(logging.Handler):

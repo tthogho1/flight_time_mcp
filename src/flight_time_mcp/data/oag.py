@@ -7,12 +7,8 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
-import boto3
 import duckdb
-from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
 
 from flight_time_mcp.data import sql
 from flight_time_mcp.data.oag_schema import EXPECTED_OAG_COLUMN_COUNT
@@ -21,12 +17,7 @@ from flight_time_mcp.errors import DataLoadError
 
 logger = logging.getLogger(__name__)
 
-# Keep startup from hanging if S3 doesn't respond (requirement 5-2-2: start within 60 seconds)
-_S3_CONFIG = Config(
-    retries={"mode": "standard", "max_attempts": 3},
-    connect_timeout=5,
-    read_timeout=20,
-)
+S3_SCHEME = "s3://"
 
 
 @dataclass(frozen=True)
@@ -53,38 +44,52 @@ class OagLoader:
     def __init__(self, aws_region: str) -> None:
         self._aws_region = aws_region
 
-    def fetch(self, uri: str, workdir: Path) -> Path:
-        """Make the OAG data available as a local file: download if s3://, otherwise use the local path."""
-        if not uri.startswith("s3://"):
-            path = Path(uri)
-            if not path.is_file():
-                raise DataLoadError(f"OAG file not found: {uri}")
-            return path
+    def prepare_source(self, cur: duckdb.DuckDBPyConnection, uri: str) -> str:
+        """Make the OAG data readable by read_parquet on this cursor and return the path to read.
 
-        parsed = urlparse(uri)
-        bucket, key = parsed.netloc, parsed.path.lstrip("/")
+        For s3:// the httpfs extension reads the object directly from S3 (no download to a local file).
+        Otherwise the URI is a local path (for tests).
+        """
+        if not uri.startswith(S3_SCHEME):
+            if not Path(uri).is_file():
+                raise DataLoadError(f"OAG file not found: {uri}")
+            return uri
+
+        bucket, _, key = uri.removeprefix(S3_SCHEME).partition("/")
         if not bucket or not key:
             raise DataLoadError(f"invalid S3 URI: {uri}")
-        dest = workdir / "oag.parquet"
-        client = boto3.client("s3", region_name=self._aws_region, config=_S3_CONFIG)
         try:
-            client.download_file(bucket, key, str(dest))
-        except (BotoCoreError, ClientError) as e:
-            raise DataLoadError(f"failed to download OAG data from {uri}: {e}") from e
-        return dest
+            cur.execute(sql.DISABLE_EXTENSION_AUTOINSTALL)
+            for statement in sql.LOAD_S3_EXTENSIONS:
+                cur.execute(statement)
+        except duckdb.Error as e:
+            raise DataLoadError(
+                "failed to load the DuckDB httpfs/aws extensions; install them first "
+                f"(INSTALL httpfs; INSTALL aws;): {e}"
+            ) from e
+        try:
+            for statement in sql.SET_S3_HTTP_OPTIONS:
+                cur.execute(statement)
+            cur.execute(sql.CREATE_S3_SECRET, {"region": self._aws_region})
+        except duckdb.Error as e:
+            raise DataLoadError(f"failed to configure S3 access: {e}") from e
+        return uri
 
-    def load_flights(self, cur: duckdb.DuckDBPyConnection, path: Path) -> FlightsBuildStats:
-        """Read the Parquet, build flights and its indexes (for server startup)."""
-        self._load_raw(cur, path)
+    def load_flights(self, cur: duckdb.DuckDBPyConnection, source: str) -> FlightsBuildStats:
+        """Read the Parquet, build flights and its indexes (for server startup).
+
+        source is what prepare_source returned: an s3:// URI or a local path.
+        """
+        self._load_raw(cur, source)
         stats = self._build_flights(cur)
         cur.execute(sql.DROP_OAG_RAW)
         for statement in sql.INDEXES_FLIGHTS:
             cur.execute(statement)
         return stats
 
-    def extract_location_codes(self, cur: duckdb.DuckDBPyConnection, path: Path) -> OagLocationCodes:
+    def extract_location_codes(self, cur: duckdb.DuckDBPyConnection, source: str) -> OagLocationCodes:
         """Extract the airport-city mapping and departure counts the location master needs (for B-01)."""
-        self._load_raw(cur, path)
+        self._load_raw(cur, source)
         self._build_flights(cur)
         codes = OagLocationCodes(
             airport_city_pairs=fetch_dicts(cur, sql.OAG_AIRPORT_CITY_PAIRS),
@@ -97,9 +102,9 @@ class OagLoader:
         return codes
 
     @staticmethod
-    def _load_raw(cur: duckdb.DuckDBPyConnection, path: Path) -> None:
+    def _load_raw(cur: duckdb.DuckDBPyConnection, source: str) -> None:
         """Read the Parquet into oag_raw and assign column names."""
-        params = {"path": str(path)}
+        params = {"path": source}
         try:
             column_count = fetch_scalar(cur, sql.COUNT_PARQUET_COLUMNS, params)
         except duckdb.Error as e:

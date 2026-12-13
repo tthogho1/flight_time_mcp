@@ -2,9 +2,9 @@
 
 | 項目 | 内容 |
 |---|---|
-| 対象機能 | ローカルで動く MCP サーバー一式（`changes/20261201-local-mcp-server/tasklist.md`） |
+| 対象機能 | ローカルで動く MCP サーバー一式（`changes/20261201-local-mcp-server/tasklist.md`）。OAG の S3 読み込みは `changes/20261213-duckdb-httpfs-s3/tasklist.md` で DuckDB httpfs による直接読み込みへ変更 |
 | 入力設計書 | `docs/specs/basic-design.md` 0.4（1-1 ツール呼び出しの流れ、3-1〜3-5）、`docs/specs/api/openapi.yaml`、`docs/specs/detailed-design.md` 0.3（1-2〜1-7、2-5、5-3、7 章） |
-| 作成日 | 2026-12-02 |
+| 作成日 | 2026-12-02（最終更新 2026-12-13: S3 スタブ方式を疑似 S3 サーバーへ変更） |
 | ID 接頭辞 | `IT-MCP-nnn` |
 | 共通テストデータ | `server-startup.md` の 4 章（DS-OAG、DS-LOC、API キーの固定値）を使う |
 
@@ -21,16 +21,17 @@
 | 区分 | 内容 |
 |---|---|
 | 実接続する | `create_app` 全体、MCP SDK（`MCPServer`、Streamable HTTP、ステートレス・JSON 応答）、`ToolRuntime`、サービス 3 つ、`DataStore`、DuckDB、MCP クライアント（`mcp.client.streamable_http.streamable_http_client` ＋ `httpx2.AsyncClient`） |
-| スタブにする | なし（S3 は使わずローカルの Parquet を読む。S3 経由の起動は `server-startup.md`）。IT-MCP-033 だけ boto3 クライアントをスタブにする |
+| スタブにする | 通常のケースはなし（S3 は使わずローカルの Parquet を読む。S3 経由の起動失敗は `server-startup.md`）。IT-MCP-033 だけ、`127.0.0.1` のエフェメラルポートで動く疑似 S3 サーバー（S3 互換の最小 HTTP サーバー。パス形式、HEAD と Range 付き GET に応答）を使い、DuckDB の httpfs に HTTP で読ませる。実 S3 には接続しない |
 | 対象外 | CloudFront / ALB 経由の動作、性能（総合テストの `-m aws`）、本物のデータ件数 |
 
 ## 3. テスト環境方針
 
-- 実行手段はすべて `pytest`（画面がないため playwright は使わない）。外部ネットワークに接続しない。
+- 実行手段はすべて `pytest`（画面がないため playwright は使わない）。外部ネットワークに接続しない（IT-MCP-033 の疑似 S3 サーバーが待ち受ける `127.0.0.1` のループバックは対象外）。
 - 既定の接続方式は **ASGI トランスポート**（`httpx2.ASGITransport(app=app)` を `httpx2.AsyncClient` に渡し、`Authorization: Bearer <正しいキー>` を既定ヘッダーにする）。lifespan を実行し、READY になってからテストを始める（`/health` が 200 になるまでポーリング。最大 10 秒）。
 - IT-MCP-002 だけは、`127.0.0.1` の空きポートで uvicorn を実際に起動し、実ソケットで接続する。
 - アプリはテストごとに `create_app()` で作り直す（`session_manager.run()` は 1 回しか呼べないため）。起動コストを避けるため、読み取り専用のテストはモジュール単位のフィクスチャで共有してよいが、状態を変える差し替えをするケース（IT-MCP-033 など）は共有しない。
-- 後始末: クライアントを閉じ、lifespan を終了する。差し替えは `monkeypatch` で元に戻す。
+- IT-MCP-033 の疑似 S3 サーバーは `fake_s3` フィクスチャ（`tests/integration/helpers.py` の `FakeS3`）が起動・停止する。詳細（`OagLoader.prepare_source` を包んで本物の設定を実行・記録したうえで、同名のシークレットを `ENDPOINT`＝疑似サーバー、`URL_STYLE` path、`USE_SSL` false で作り直す方式、ダミーの `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` の環境変数設定）は `server-startup.md` 3 章と IT-START-011 に従う。
+- 後始末: クライアントを閉じ、lifespan を終了し、疑似 S3 サーバーを停止する。差し替えは `monkeypatch` で元に戻す。
 
 ## 4. テストデータ方針
 
@@ -1070,11 +1071,13 @@ localhost 以外の Host ヘッダー（内部 ALB のドメイン名）でも�
 
 ### 概要
 
-読み込み完了後のツール呼び出しで S3 やインターネットへアクセスしないこと（禁止事項 3）を確認する。
+読み込み完了後のツール呼び出しで S3 やインターネットへアクセスしないこと（禁止事項 3）を確認する。OAG は DuckDB の httpfs が疑似 S3 サーバー（`127.0.0.1`）から HTTP で読み込む構成とし、起動時には疑似サーバーへ実際にリクエストが届き、ツール呼び出し中は届かないことを対比で確認する。
 
 ### 前提条件
 
-- `OAG_PARQUET_URI` が `s3://` で、boto3 クライアントをスタブにしている。読み込みは成功して READY になる。ソケット接続を禁止・記録するフィクスチャがある
+- `OAG_PARQUET_URI` が `s3://test-bucket/oag/data.parquet` で、`server-startup.md` 3 章の疑似 S3 サーバー（`fake_s3` フィクスチャ）が DS-OAG（`oag_small.parquet`）を配信している。読み込みは成功して READY になる
+- ダミーの `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` を環境変数に入れている（`credential_chain` のため）
+- 外部へのソケット接続を禁止・記録するフィクスチャ（`network_guard`）がある。疑似サーバーが待ち受ける `127.0.0.1` へのループバック接続は外部接続の試行に数えない
 
 ### 入力
 
@@ -1082,11 +1085,13 @@ localhost 以外の Host ヘッダー（内部 ALB のドメイン名）でも�
 
 ### 手順
 
-1. READY になったら、スタブの S3 呼び出し回数と、ソケット接続の試行回数を記録する
+1. READY になったら、疑似サーバーへのリクエスト数と、`network_guard` が記録した外部接続の試行回数を記録する
 2. 4 ツールを呼ぶ
-3. 再び回数を確認する
+3. 再び疑似サーバーへのリクエスト数と外部接続の試行回数を確認する
 
 ### 期待結果
 
-- 4 ツールすべてが成功すること
-- S3 の呼び出し回数と外部へのソケット接続の試行回数が、ツール呼び出しの前後で増えていないこと
+- READY 時点（手順 1）で疑似サーバーへのリクエストが 1 件以上あること（起動時に httpfs が実際に HTTP で読み込んでいる）
+- 4 ツールすべてが `is_error=false`、`status=ok` で成功すること
+- 疑似サーバーへのリクエスト数が、ツール呼び出しの前後で増えていないこと
+- `network_guard` の外部接続の試行回数が、ツール呼び出しの前後で増えていないこと

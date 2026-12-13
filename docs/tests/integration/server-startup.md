@@ -2,9 +2,9 @@
 
 | 項目 | 内容 |
 |---|---|
-| 対象機能 | ローカルで動く MCP サーバー一式（`changes/20261201-local-mcp-server/tasklist.md`） |
+| 対象機能 | ローカルで動く MCP サーバー一式（`changes/20261201-local-mcp-server/tasklist.md`）。OAG の S3 読み込みは `changes/20261213-duckdb-httpfs-s3/tasklist.md` で DuckDB httpfs による直接読み込みへ変更 |
 | 入力設計書 | `docs/specs/basic-design.md` 0.4（1-1 起動時の処理の流れ、3-1、5-2、6-3）、`docs/specs/detailed-design.md` 0.3（1-1、1-8、2-5、4 章、5-1、5-2、7 章）、`docs/specs/api/openapi.yaml`（`/health`） |
-| 作成日 | 2026-12-02 |
+| 作成日 | 2026-12-02（最終更新 2026-12-13: S3 スタブ方式を疑似 S3 サーバーへ変更） |
 | ID 接頭辞 | `IT-START-nnn` |
 | 関連ファイル | `mcp-tools-over-http.md`、`auth-and-logging.md`、`location-master-build.md`（共通テストデータは本書 4 章を参照する） |
 
@@ -14,24 +14,27 @@
 - 各テーブルの内容は、`DataStore.cursor()` で SELECT して確認する（読み取りのみ。READY 後に書き込まない）。
 - 異常系（読み込み失敗）は `exit_on_load_failure=False` で `create_app` を作り、プロセスが終了しない状態で FAILED と `/health` 503 を観測する。SIGTERM を送る経路だけは別ケース（IT-START-012）でシグナル送信関数を差し替えて確認する。
 - 単体テストで担保済みの範囲は重複して検証しない（`normalize_text`、`minutes_to_hhmm`、`row_to_flight` の変換ロジック、SQL 個別の正しさ）。ここでは「読み込んだ結果が DuckDB に正しく入り、HTTP から見える」ことに寄せる。
-- 起動 60 秒以内・本物のデータ件数（46,444 行）・S3 への実接続は総合テスト（`-m aws`）に持ち越す。
+- S3 経由の読み込み（IT-START-011）は、OAG を DuckDB の httpfs が S3 から直接読む構成を、`127.0.0.1` で動く疑似 S3 サーバーに向けて検証する。本物の接続設定（拡張機能の LOAD、タイムアウト・リトライ、`credential_chain` のシークレット）を実行したうえで、読み込み先だけを疑似サーバーへ向ける。
+- 起動 60 秒以内・本物のデータ件数（46,444 行）・実 S3 への接続は総合テスト（`-m aws`）に持ち越す。
 
 ## 2. テスト対象範囲
 
 | 区分 | 内容 |
 |---|---|
-| 実接続する（本物を使う） | `create_app`、3 つのミドルウェア、`/health`、`DataStore`（インメモリ DuckDB）、`DataLoader`、`OagLoader`、`LocationMasterLoader`、`Settings`、`configure_logging` |
-| スタブ・モックにする | S3（boto3 のクライアントを差し替え、またはローカルパスを使う。外部ネットワークには接続しない）、読み込みの途中停止（イベントで待たせる）、シグナル送信（`os.kill` 相当） |
+| 実接続する（本物を使う） | `create_app`、3 つのミドルウェア、`/health`、`DataStore`（インメモリ DuckDB）、`DataLoader`、`OagLoader`、`LocationMasterLoader`、`Settings`、`configure_logging`、DuckDB の httpfs・aws 拡張（S3 経由のケースのみ。HTTP で疑似サーバーを実際に読みに行く） |
+| スタブ・モックにする | S3（`127.0.0.1` のエフェメラルポートで動く S3 互換の最小 HTTP サーバー。パス形式、HEAD と Range 付き GET に応答する。実 S3 には接続しない）、読み込みの途中停止（イベントで待たせる）、シグナル送信（`os.kill` 相当） |
 | 対象外 | CloudFront / ALB / ECS / Secrets Manager（Terraform・デプロイの機能）、ツールの検索結果の正しさ（`mcp-tools-over-http.md`） |
 
 ## 3. テスト環境方針
 
-- 実行手段はすべて `pytest`。画面がないため playwright は使わない。外部ネットワークに接続しない（ソケット接続を禁止するフィクスチャで、意図しない通信をテスト失敗にする）。
+- 実行手段はすべて `pytest`。画面がないため playwright は使わない。外部ネットワークに接続しない（ソケット接続を禁止するフィクスチャで、意図しない通信をテスト失敗にする。疑似 S3 サーバーが待ち受ける `127.0.0.1` のループバックだけは対象外）。
+- 疑似 S3 サーバーは `fake_s3` フィクスチャ（`tests/integration/helpers.py` の `FakeS3`）が起動・停止する。`OagLoader.prepare_source` を包み、本物の設定（拡張機能の自動インストール無効、`LOAD httpfs`・`LOAD aws`、`http_timeout` 10 秒・`http_retries` 2 回、`credential_chain` のシークレット作成）を実行して記録したうえで、同名（`sql.S3_SECRET_NAME`）のシークレットを `ENDPOINT`＝疑似サーバー、`URL_STYLE` path、`USE_SSL` false で作り直す。`credential_chain` が使えるよう、ダミーの `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` を環境変数に入れる。
+- エラーの模擬: `403` / `404` は疑似サーバーがそのステータスを返す。`timeout` は疑似サーバーが 3 秒遅らせ、DuckDB 側を `http_timeout` 1 秒・`http_retries` 0 に上書きして短時間で失敗させる。
 - アプリは**テストごとに `create_app()` で新しく作る**（`session_manager.run()` は 1 インスタンスにつき 1 回しか呼べないため）。lifespan を実行できるヘルパー（`app.router.lifespan_context` など）で起動・終了する。
 - HTTP クライアントは `httpx2.AsyncClient`（ASGI トランスポート）。
-- `Settings` は環境変数ではなく引数で組み立てる（`MCP_API_KEY`＝テスト用の 32 文字以上の固定値、`OAG_PARQUET_URI`＝`tests/fixtures/` のローカルパス、`LOCATIONS_DIR`＝`tests/fixtures/locations/`）。
+- `Settings` は環境変数ではなく引数で組み立てる（`MCP_API_KEY`＝テスト用の 32 文字以上の固定値、`OAG_PARQUET_URI`＝`tests/fixtures/` のローカルパス（S3 ケースのみ `s3://test-bucket/oag/data.parquet`）、`LOCATIONS_DIR`＝`tests/fixtures/locations/`）。
 - READY 待ちは「`/health` が 200 になるまで 0.05 秒間隔でポーリング、最大 10 秒」とする（固定 sleep は使わない）。LOADING 状態の観測は、読み込みを `threading.Event` で止めて行い、タイムアウトで落とさず確実に再現する。
-- 後始末: lifespan を終了させ、一時ディレクトリ（`tmp_path`）を破棄する。グローバルなロガー設定はテストごとに元へ戻す。
+- 後始末: lifespan を終了させ、疑似 S3 サーバーを停止し、一時ディレクトリ（`tmp_path`）を破棄する。グローバルなロガー設定・環境変数の差し替えはテストごとに元へ戻す。
 
 ## 4. テストデータ方針（全結合テスト共通。他のファイルはここを参照する）
 
@@ -146,7 +149,7 @@ NH203 の「NRT→HKG」行は乗り継ぎ 1 区間目 N5（`NRT→HKG` 12:00→
 | IT-START-008 | DB障害 | pytest | OAG ファイルがない場合の FAILED と 503 |
 | IT-START-009 | データ形式整合性 | pytest | OAG の列数が 53 でない場合の FAILED |
 | IT-START-010 | DB障害 | pytest | 地点マスタ CSV がない場合の FAILED |
-| IT-START-011 | 外部サービス障害 | pytest | S3 の取得失敗（403 / 404 / タイムアウト）で FAILED |
+| IT-START-011 | 外部サービス障害 | pytest | S3 の取得失敗（403 / 404 / タイムアウト）で FAILED。取得成功後は S3 へ再アクセスしない |
 | IT-START-012 | 部分失敗 | pytest | 失敗時に自プロセスへ SIGTERM を送る |
 | IT-START-013 | 設定値差異 | pytest | API キー未設定・短すぎる場合は CRITICAL を出して終了コード 1 |
 | IT-START-014 | 設定値差異 | pytest | 不正な `LOG_LEVEL` でもスタックトレースだけで落ちない |
@@ -491,29 +494,55 @@ OAG の読み込みが成功しても、地点マスタの CSV が欠けてい�
 
 ### 概要
 
-`OAG_PARQUET_URI` が `s3://` のとき、boto3 クライアントをスタブに差し替え、S3 側のエラーで FAILED になることを確認する（実 S3 には接続しない）。
+`OAG_PARQUET_URI` が `s3://` のとき、DuckDB の httpfs が S3 のオブジェクトを直接読みに行く。S3 の代わりに `127.0.0.1` の疑似 S3 サーバーを立て、S3 側のエラーで FAILED になること、および読み込み成功後のリクエスト処理中は S3 へ再アクセスしないことを確認する（実 S3 には接続しない）。
 
 ### 前提条件
 
-- boto3 の S3 クライアントを `Stubber` などで差し替え、実ネットワークへの通信を禁止している
+- 本書 3 章の疑似 S3 サーバー（`fake_s3` フィクスチャ）を使う。パス形式、HEAD と Range 付き GET に応答する
+- `OagLoader.prepare_source` を包み、本物の設定（拡張機能の自動インストール無効、`LOAD httpfs`・`LOAD aws`、`http_timeout` 10 秒・`http_retries` 2 回、`credential_chain` のシークレット作成）を実行して記録したうえで、同名のシークレットを `ENDPOINT`＝疑似サーバー、`URL_STYLE` path、`USE_SSL` false で作り直している
+- `credential_chain` のため、ダミーの `AWS_ACCESS_KEY_ID`（例: `AKIADUMMYDUMMYDUMMY`）と `AWS_SECRET_ACCESS_KEY` を環境変数に入れている
+- ログを JSON で取得できる（`configure_logging("INFO")`）
 
 ### 入力
 
 - `OAG_PARQUET_URI` = `s3://test-bucket/oag/data.parquet`
-- スタブの応答を 3 パターンにする: (a) 403 AccessDenied、(b) 404 NoSuchKey、(c) 読み取りタイムアウト（`ReadTimeoutError`）
+- 疑似サーバーの応答を 3 パターンにする: (a) `403`（アクセス拒否）、(b) `404`（オブジェクトなし）、(c) `timeout`（疑似サーバーが 3 秒遅らせ、DuckDB 側を `http_timeout` 1 秒・`http_retries` 0 に上書きする）
+- 成功パターン: 疑似サーバーが DS-OAG（`oag_small.parquet`）を配信する
 
 ### 手順
 
-1. 各パターンでアプリを起動し、FAILED まで待つ
-2. `/health` とログを確認する
-3. スタブに渡された設定（接続タイムアウト・読み取りタイムアウト・リトライ設定）を確認する
+**A. 取得失敗（3 パターンそれぞれ）**
+
+1. 疑似サーバーを該当パターンで起動し、アプリを起動して FAILED まで待つ
+2. `/health`、JSON ログ、応答本文を確認する
+3. 疑似サーバーが記録したリクエストのパスと、`prepare_source` が実行した SQL の順序を確認する
+
+**B. 取得成功後（READY 後のリクエスト）**
+
+1. 疑似サーバーが DS-OAG を配信する状態でアプリを起動し、READY まで待つ
+2. `prepare_source` の呼び出し記録（渡された URI と回数）と、疑似サーバーへのリクエスト数を記録する
+3. 正しいキーで `search_locations`（`query=東京`）を 1 回呼ぶ
+4. 疑似サーバーへのリクエスト数を再度確認する
 
 ### 期待結果
 
-- 3 パターンとも `/health` が 503 `status=error`、`event=data_load_failed`（CRITICAL）が出ること
-- ログとレスポンスに AWS の認証情報が含まれないこと
-- クライアントの設定が、接続タイムアウト 5 秒、読み取りタイムアウト 20 秒、リトライ最大 3 回（`standard` モード）であること
-- S3 の呼び出しが `GetObject` 相当の 1 操作だけで、読み込み完了後の `/mcp` 処理中には S3 を呼ばないこと（READY 後に `search_locations` を 1 回呼んでもスタブの呼び出し回数が増えない）
+**A. 取得失敗**
+
+- 3 パターンとも `/health` が HTTP 503、ボディ `{"status":"error"}`
+- `level=CRITICAL`、`event=data_load_failed` のログがそれぞれ 1 件であること
+- ログ全文と `/health` の応答に、ダミーの `AWS_ACCESS_KEY_ID` の値と `AWS_SECRET_ACCESS_KEY` の値が含まれないこと
+- 実行された SQL が、本物の設定の順番どおりであること（拡張機能の自動インストール無効 → `LOAD httpfs`・`LOAD aws` → `http_timeout`・`http_retries` の設定 → `credential_chain` のシークレット作成）
+- 疑似サーバーへのリクエストが 1 件以上あり、そのパスがすべて `/test-bucket/oag/data.parquet` であること（別のバケット・キーを読みに行かない）
+
+**B. 取得成功後**
+
+- `prepare_source` が `s3://test-bucket/oag/data.parquet` で 1 回だけ呼ばれていること
+- READY 時点で疑似サーバーへのリクエストが 1 件以上あること（httpfs が実際に HTTP で読みに来ている）
+- `search_locations` の結果が `isError=false` で、呼び出し後も疑似サーバーへのリクエスト数が増えていないこと（読み込み完了後は S3 を呼ばない）
+
+### 備考
+
+旧方式（boto3 クライアントの差し替えと、接続 5 秒・読み取り 20 秒・リトライ 3 回の確認）は廃止した。タイムアウト・リトライの値は設定 SQL の実行記録として確認し、`timeout` パターンのみ短い値へ上書きして実時間を抑える。
 
 ## IT-START-012 読み込み失敗時の自プロセス終了
 

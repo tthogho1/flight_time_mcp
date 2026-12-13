@@ -1,5 +1,6 @@
 """Settings read from environment variables (detailed design 5-1)."""
 
+import re
 from pathlib import Path
 
 from pydantic import Field, SecretStr, field_validator
@@ -12,6 +13,8 @@ DEFAULT_OAG_PARQUET_URI = "s3://wikivoyage-bucket/pages/oag-export/data"
 DEFAULT_AWS_REGION = "ap-northeast-1"
 DEFAULT_LOG_LEVEL = "INFO"
 LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+# AWS region names such as ap-northeast-1 or us-gov-west-1
+AWS_REGION_PATTERN = re.compile(r"[a-z]{2}(-[a-z]+)+-[0-9]")
 
 
 class Settings(BaseSettings):
@@ -33,6 +36,13 @@ class Settings(BaseSettings):
     def _check_api_key_length(cls, value: SecretStr) -> SecretStr:
         if len(value.get_secret_value()) < MIN_API_KEY_LENGTH:
             raise ValueError(f"MCP_API_KEY must be at least {MIN_API_KEY_LENGTH} characters")
+        return value
+
+    @field_validator("aws_region")
+    @classmethod
+    def _check_aws_region(cls, value: str) -> str:
+        if not AWS_REGION_PATTERN.fullmatch(value):
+            raise ValueError("AWS_REGION must be an AWS region name such as ap-northeast-1")
         return value
 
     @field_validator("log_level")

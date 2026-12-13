@@ -229,11 +229,11 @@ def test_ut_rep_014_print_report(capsys, tmp_path, skipped):
     build_locations.print_report(data, tmp_path / "out")
     out = capsys.readouterr().out
     assert str(tmp_path / "out") in out
-    assert "airports.csv : 2 件" in out
-    assert "cities.csv   : 1 件" in out
-    assert "aliases.csv  : 5 件" in out
-    assert "日本語名がない空港: 1 件" in out
-    assert "日本語名がない都市: 0 件" in out
-    assert "OurAirports にない空港: 1 件" in out
+    assert "airports.csv : 2 rows" in out
+    assert "cities.csv   : 1 rows" in out
+    assert "aliases.csv  : 5 rows" in out
+    assert "Airports without a Japanese name: 1" in out
+    assert "Cities without a Japanese name: 0" in out
+    assert "Airports not in OurAirports: 1" in out
     assert "B" in out
     assert ("airport:XXX:どこか" in out) is bool(skipped)
